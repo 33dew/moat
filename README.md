@@ -4,7 +4,7 @@
 
 Moat is a node daemon for people who build their own hosting panel: game servers, Discord bots and websites. Install it on a VPS or dedicated server, and every server you create gets hard limits that a misbehaving or malicious tenant cannot get around.
 
-> Status: stage 1 — isolation core, server lifecycle and supervisor daemon. The HTTP/WebSocket API, file manager, SFTP, networking and backups come next.
+> Status: stage 2 — isolation core, supervisor daemon and the HTTP/WebSocket API with a TypeScript SDK. File manager, SFTP, networking and backups come next.
 
 ## The problem
 
@@ -78,7 +78,8 @@ moat rm mc1
 | `set` | Changes limits: CPU, memory, pids and IO live; disk grows online and shrinks while stopped |
 | `console` / `send` / `logs` | Talk to the server's stdin and read its output |
 | `status` / `list` / `path` | Inspect servers, usage and their data directory |
-| `daemon` | Supervisor: restores servers after a reboot and restarts crashed ones |
+| `daemon` | Supervisor and API: restores servers after a reboot, restarts crashed ones, serves the panel API |
+| `token` | Prints the node token or mints a server token |
 
 ### Install scripts
 
@@ -96,6 +97,81 @@ On start it remounts every server volume, recreates containers whose configurati
 
 Data lives under `/var/lib/moat` (override with `--root` or `MOAT_ROOT`).
 
+## API for your panel
+
+The daemon serves an HTTP API on `0.0.0.0:8080` (`--listen` to change, `--no-api` to turn off). The full spec is in [`docs/openapi.yaml`](docs/openapi.yaml).
+
+```sh
+moat token                                        # node token for your panel
+moat token --rotate                               # new node token (invalidates all server tokens)
+moat token --server mc1 --scopes console,stats --ttl 600
+```
+
+The panel authenticates with the node token: `Authorization: Bearer <token>`. It is stored in `/var/lib/moat/config.json` (mode 0600) together with `listen` and `webhook_url`.
+
+| Endpoint | |
+| --- | --- |
+| `GET /api/system` | CPUs, memory and disk of the node, how much is allocated |
+| `GET /api/servers`, `POST /api/servers` | List, create (install and optional start run in the background) |
+| `GET`, `PATCH`, `DELETE /api/servers/{id}` | Inspect, change limits or config, delete with data |
+| `POST /api/servers/{id}/power` | `{"action": "start" \| "stop" \| "restart" \| "kill"}`, `?wait=true` to block |
+| `POST /api/servers/{id}/command` | Write a line to stdin |
+| `POST /api/servers/{id}/reinstall` | Run the install script again |
+| `GET /api/servers/{id}/logs`, `/install-log`, `/stats` | Console history, install output, live usage |
+| `POST /api/servers/{id}/tokens` | Mint a short-lived token for a player |
+| `GET /api/servers/{id}/ws` | WebSocket: console, status, stats, events |
+
+### Player tokens
+
+Your users' browsers can talk to the node directly, so console traffic never goes through your panel. The panel mints a token limited to one server and a set of scopes (`console`, `command`, `power`, `stats`) and hands it to the browser:
+
+```ts
+const { token } = await moat.issueToken("mc1", { scopes: ["console", "command", "stats"], ttl: 900 });
+```
+
+Tokens are HS256 JWTs signed with the node token, so a panel can also sign them itself: `{"sub": "mc1", "scopes": [...], "iat": ..., "exp": ...}`.
+
+### WebSocket
+
+`GET /api/servers/{id}/ws?token=...`. Every frame is JSON `{"event": ..., "data": ...}`.
+
+- From the node: `console` (output, starting with the last 100 lines), `status`, `stats` every 2 s, events such as `server.crashed`, and `error`.
+- From the client: `{"event": "command", "data": "say hi"}` and `{"event": "power", "data": "restart"}`, if the token allows it.
+
+### Webhooks
+
+Start the daemon with `--webhook-url https://panel.example/moat` and it POSTs every event (`server.created`, `server.status`, `server.crashed`, `server.oom`, `install.finished`, `install.failed`, ...) as JSON with `X-Moat-Event` and `X-Moat-Signature: sha256=<HMAC-SHA256 of the body, keyed with the node token>`. Failed deliveries are retried 3 times.
+
+### TypeScript SDK
+
+[`sdk/ts`](sdk/ts) has no dependencies and works in Node 22+ and browsers.
+
+```ts
+import { Moat, verifyWebhook } from "@moat/sdk";
+
+const moat = new Moat({ url: "https://node1.example:8080", token: process.env.MOAT_TOKEN! });
+
+await moat.create({
+  id: "bot1",
+  image: "node:22-alpine",
+  cmd: ["node", "index.js"],
+  limits: { cpu: 0.5, memory: "512M", disk: "2G" },
+  start: true,
+});
+
+const con = moat.console("bot1", {
+  output: (chunk) => process.stdout.write(chunk),
+  stats: (s) => console.log(s.cpu_percent, s.memory),
+});
+con.send("help");
+
+const event = await verifyWebhook(rawBody, req.headers["x-moat-signature"], process.env.MOAT_TOKEN!);
+```
+
+### TLS
+
+The API speaks plain HTTP. Put it behind a reverse proxy with TLS (Caddy, nginx) or bind it to a private network (`--listen 10.0.0.5:8080`, WireGuard, Tailscale). Never expose the node token over plain HTTP.
+
 ## Development
 
 ```sh
@@ -103,6 +179,12 @@ Data lives under `/var/lib/moat` (override with `--root` or `MOAT_ROOT`).
 ./scripts/vm.sh moat check
 ./scripts/vm.sh sh /var/lib/moat-dev/tests/abuse.sh
 ./scripts/vm.sh sh /var/lib/moat-dev/tests/lifecycle.sh
+
+./scripts/vm-daemon.sh start --webhook-url http://127.0.0.1:9099/
+export MOAT_TOKEN=$(./scripts/vm-daemon.sh token | tail -1)
+./scripts/vm-node.sh /tests/api.mjs
+(cd sdk/ts && npm i && npm run build) && ./scripts/vm-node.sh /tests/sdk.mjs
+./scripts/vm-daemon.sh stop
 ```
 
 On macOS these run inside the Docker Desktop Linux VM.

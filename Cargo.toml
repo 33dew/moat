@@ -6,6 +6,12 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+hex = "0.4"
+hmac = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
 bollard = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"

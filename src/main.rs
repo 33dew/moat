@@ -1,9 +1,14 @@
+mod api;
+mod auth;
+mod config;
 mod daemon;
 mod docker;
+mod events;
 mod host;
 mod server;
 mod size;
 mod spec;
+mod stats;
 mod storage;
 mod sys;
 
@@ -71,6 +76,22 @@ enum Cmd {
         max_crashes: usize,
         #[arg(long, default_value_t = 600)]
         crash_window: u64,
+        #[arg(long)]
+        listen: Option<String>,
+        #[arg(long)]
+        no_api: bool,
+        #[arg(long)]
+        webhook_url: Option<String>,
+    },
+    Token {
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        scopes: Option<Vec<String>>,
+        #[arg(long, default_value_t = 900)]
+        ttl: u64,
+        #[arg(long)]
+        rotate: bool,
     },
 }
 
@@ -323,9 +344,44 @@ async fn run(cli: Cli) -> Result<()> {
             docker::send(&d, &docker::container_name(&id), &line.join(" ")).await?;
         }
         Cmd::Console { id } => console(&layout, &id).await?,
-        Cmd::Daemon { once, max_crashes, crash_window } => {
+        Cmd::Daemon { once, max_crashes, crash_window, listen, no_api, webhook_url } => {
             layout.ensure()?;
-            daemon::run(layout, once, daemon::Policy { max_crashes, window: crash_window }).await?;
+            let api = if once || no_api {
+                None
+            } else {
+                let (mut cfg, fresh) = config::load_or_create(&layout.root)?;
+                if fresh {
+                    println!("generated node token in {}; show it with `moat token`", layout.root.join("config.json").display());
+                }
+                if let Some(l) = listen {
+                    cfg.listen = l;
+                }
+                if webhook_url.is_some() {
+                    cfg.webhook_url = webhook_url;
+                }
+                Some(daemon::ApiOpts { cfg })
+            };
+            daemon::run(layout, once, daemon::Policy { max_crashes, window: crash_window }, api).await?;
+        }
+        Cmd::Token { server, scopes, ttl, rotate } => {
+            let (mut cfg, _) = config::load_or_create(&layout.root)?;
+            if rotate {
+                cfg.token = config::random_hex(32)?;
+                config::save(&layout.root, &cfg)?;
+                eprintln!("node token rotated; restart the daemon and update your panel");
+            }
+            match server {
+                None => println!("{}", cfg.token),
+                Some(id) => {
+                    layout.load(&id)?;
+                    let scopes = scopes.unwrap_or_else(|| auth::SCOPES.iter().map(|s| s.to_string()).collect());
+                    if let Some(bad) = scopes.iter().find(|s| !auth::SCOPES.contains(&s.as_str())) {
+                        bail!("unknown scope {bad}; allowed: {}", auth::SCOPES.join(", "));
+                    }
+                    let iat = spec::now();
+                    println!("{}", auth::issue(&cfg.token, &auth::Claims { sub: id, scopes, iat, exp: iat + ttl })?);
+                }
+            }
         }
     }
     Ok(())
@@ -451,12 +507,10 @@ async fn create(layout: &Layout, a: CreateArgs) -> Result<()> {
     };
     let _g = layout.lock(&spec.id)?;
     let d = docker::connect()?;
-    let mut s = layout.provision(&spec, backend)?;
+    let mut s = server::create(layout, &d, &spec, backend).await?;
     let r = async {
         if s.spec.install.is_some() {
             server::install(layout, &d, &mut s).await?;
-        } else {
-            s.installed = true;
         }
         server::ensure_container(layout, &d, &mut s).await
     }

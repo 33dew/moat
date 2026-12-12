@@ -46,18 +46,42 @@ pub async fn install(layout: &Layout, d: &Docker, s: &mut Server) -> Result<()> 
     std::fs::write(dir.join("install.sh"), inst.script.replace("\r\n", "\n"))?;
     s.installed = false;
     layout.save(s)?;
-    let (code, out) = docker::run_install(d, s, &dir, inst.timeout).await?;
+    s.install_error = None;
+    let r = docker::run_install(d, s, &dir, inst.timeout).await;
     let log = layout.install_log(&s.spec.id);
-    let tail = if out.len() > 1 << 20 { &out[out.len() - (1 << 20)..] } else { &out[..] };
-    std::fs::write(&log, tail)?;
-    match code {
-        0 => {
-            s.installed = true;
-            layout.save(s)
+    let err = match r {
+        Ok((code, out)) => {
+            let start = out.len().saturating_sub(1 << 20);
+            let start = (start..out.len()).find(|i| out.is_char_boundary(*i)).unwrap_or(out.len());
+            std::fs::write(&log, &out[start..])?;
+            match code {
+                0 => None,
+                -1 => Some(format!("install timed out after {} s", inst.timeout)),
+                c => Some(format!("install script exited with {c}")),
+            }
         }
-        -1 => bail!("install timed out after {} s (log: {})", inst.timeout, log.display()),
-        c => bail!("install script exited with {c} (log: {})", log.display()),
+        Err(e) => Some(format!("{e:#}")),
+    };
+    s.installed = err.is_none();
+    s.install_error = err.clone();
+    layout.save(s)?;
+    match err {
+        None => Ok(()),
+        Some(e) => bail!("{e} (log: {})", log.display()),
     }
+}
+
+pub async fn create(layout: &Layout, d: &Docker, spec: &crate::spec::Spec, backend: crate::spec::Backend) -> Result<Server> {
+    let mut s = layout.provision(spec, backend)?;
+    if s.spec.install.is_none() {
+        s.installed = true;
+        layout.save(&s)?;
+    }
+    if let Err(e) = docker::pull(d, &s.spec.image).await {
+        let _ = destroy(layout, d, &s).await;
+        return Err(e);
+    }
+    Ok(s)
 }
 
 pub async fn start(layout: &Layout, d: &Docker, s: &mut Server) -> Result<()> {

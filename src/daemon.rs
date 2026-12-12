@@ -1,10 +1,15 @@
+use crate::api::{self, App};
+use crate::config::Config;
 use crate::docker;
+use crate::events::{self, Bus};
 use crate::server;
 use crate::spec::{Desired, now};
 use crate::storage::Layout;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bollard::Docker;
 use futures_util::StreamExt;
+use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Policy {
@@ -35,8 +40,9 @@ pub async fn reconcile(layout: &Layout, d: &Docker) -> Result<()> {
     Ok(())
 }
 
-async fn on_die(layout: &Layout, d: &Docker, id: &str, code: i64, p: &Policy) -> Result<()> {
-    let _g = layout.lock(id)?;
+async fn on_die(layout: &Layout, d: &Docker, bus: &Bus, id: &str, code: i64, p: &Policy) -> Result<()> {
+    let lock = |l: &Layout| l.lock(id);
+    let g = lock(layout)?;
     let Ok(mut s) = layout.load(id) else { return Ok(()) };
     if s.desired != Desired::Running || server::is_running(d, id).await? {
         return Ok(());
@@ -49,15 +55,17 @@ async fn on_die(layout: &Layout, d: &Docker, id: &str, code: i64, p: &Policy) ->
         s.desired = Desired::Stopped;
         layout.save(&s)?;
         log(id, &format!("exited with {code}; {} crashes in {} s, giving up", s.crashes.len(), p.window));
+        bus.publish("server.crashed", id, json!({ "exit_code": code, "crashes": s.crashes.len(), "gave_up": true }));
         return Ok(());
     }
     let n = s.crashes.len();
     layout.save(&s)?;
-    drop(_g);
+    drop(g);
     let delay = (1u64 << n.min(5)).min(30);
     log(id, &format!("exited with {code}; restarting in {delay} s (crash {n}/{})", p.max_crashes));
+    bus.publish("server.crashed", id, json!({ "exit_code": code, "crashes": n, "gave_up": false, "restart_in": delay }));
     tokio::time::sleep(Duration::from_secs(delay)).await;
-    let _g = layout.lock(id)?;
+    let _g = lock(layout)?;
     let Ok(s) = layout.load(id) else { return Ok(()) };
     if s.desired == Desired::Running && !server::is_running(d, id).await? {
         docker::start(d, &docker::container_name(id)).await?;
@@ -65,10 +73,16 @@ async fn on_die(layout: &Layout, d: &Docker, id: &str, code: i64, p: &Policy) ->
     Ok(())
 }
 
-pub async fn run(layout: Layout, once: bool, policy: Policy) -> Result<()> {
-    let layout = std::sync::Arc::new(layout);
-    let policy = std::sync::Arc::new(policy);
+pub struct ApiOpts {
+    pub cfg: Config,
+}
+
+pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts>) -> Result<()> {
+    let layout = Arc::new(layout);
+    let policy = Arc::new(policy);
+    let bus = Bus::new();
     let mut stop = Box::pin(shutdown());
+    let mut api_started = false;
     loop {
         let d = match docker::connect() {
             Ok(d) if d.ping().await.is_ok() => d,
@@ -82,18 +96,41 @@ pub async fn run(layout: Layout, once: bool, policy: Policy) -> Result<()> {
         if once {
             return Ok(());
         }
+        if let (Some(opts), false) = (&api, api_started) {
+            let app = Arc::new(App { layout: layout.clone(), docker: d.clone(), cfg: opts.cfg.clone(), bus: bus.clone(), busy: Default::default() });
+            let listener = tokio::net::TcpListener::bind(&opts.cfg.listen).await.with_context(|| format!("listen on {}", opts.cfg.listen))?;
+            log("-", &format!("api listening on {}", opts.cfg.listen));
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, api::router(app)).await {
+                    eprintln!("api server stopped: {e}");
+                }
+            });
+            if let Some(url) = &opts.cfg.webhook_url {
+                events::spawn_webhooks(&bus, url.clone(), opts.cfg.token.clone());
+                log("-", &format!("sending webhooks to {url}"));
+            }
+            api_started = true;
+        }
         log("-", "watching servers");
-        let mut events = Box::pin(docker::die_events(&d));
+        let mut evs = Box::pin(docker::server_events(&d));
         loop {
             tokio::select! {
-                ev = events.next() => match ev {
-                    Some(Ok((id, code))) if !id.is_empty() => {
-                        let (layout, policy, d) = (layout.clone(), policy.clone(), d.clone());
-                        tokio::spawn(async move {
-                            if let Err(e) = on_die(&layout, &d, &id, code, &policy).await {
-                                log(&id, &format!("restart failed: {e:#}"));
+                ev = evs.next() => match ev {
+                    Some(Ok(e)) if !e.server.is_empty() => {
+                        match e.action.as_str() {
+                            "start" => bus.publish("server.status", &e.server, json!({ "status": "running" })),
+                            "oom" => bus.publish("server.oom", &e.server, serde_json::Value::Null),
+                            "die" => {
+                                bus.publish("server.status", &e.server, json!({ "status": "offline", "exit_code": e.exit_code }));
+                                let (layout, policy, d, bus) = (layout.clone(), policy.clone(), d.clone(), bus.clone());
+                                tokio::spawn(async move {
+                                    if let Err(err) = on_die(&layout, &d, &bus, &e.server, e.exit_code, &policy).await {
+                                        log(&e.server, &format!("restart failed: {err:#}"));
+                                    }
+                                });
                             }
-                        });
+                            _ => {}
+                        }
                     }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => {

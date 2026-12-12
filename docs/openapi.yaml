@@ -1,0 +1,322 @@
+openapi: 3.1.0
+info:
+  title: Moat node API
+  version: 0.1.0
+  description: |
+    HTTP API of a Moat node. Your panel talks to it with the node token
+    (`moat token`, sent as `Authorization: Bearer <token>`).
+
+    Players can talk to the node directly with short-lived server tokens that
+    the panel mints with `POST /api/servers/{id}/tokens`. A server token is an
+    HS256 JWT signed with the node token, so a panel may also sign its own:
+    `{"sub": "<server id>", "scopes": [...], "iat": <unix>, "exp": <unix>}`.
+    Server tokens can be passed as a bearer header or as `?token=`.
+
+    Sizes in requests accept a number of bytes or a string with a unit
+    (`"512M"`, `"10G"`). Responses always use bytes.
+license:
+  name: MIT
+servers:
+  - url: http://localhost:8080
+security:
+  - node: []
+components:
+  securitySchemes:
+    node:
+      type: http
+      scheme: bearer
+      description: Node token, or a server token where an operation lists a scope.
+  parameters:
+    id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$' }
+    wait:
+      name: wait
+      in: query
+      description: Run synchronously and return the result instead of 202.
+      schema: { type: boolean, default: false }
+    token:
+      name: token
+      in: query
+      description: Server token, for clients that cannot set headers (browsers opening a WebSocket).
+      schema: { type: string }
+  schemas:
+    Size:
+      oneOf:
+        - { type: integer, minimum: 0, description: bytes }
+        - { type: string, example: 512M }
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+    Limits:
+      type: object
+      properties:
+        cpu: { type: number, description: 'Cores, e.g. 0.5', default: 1 }
+        memory: { $ref: '#/components/schemas/Size', description: 'Hard limit, swap disabled. Default 512M' }
+        disk: { $ref: '#/components/schemas/Size', description: 'Kernel-enforced quota. Default 1G' }
+        inodes: { type: integer, description: 'Default: disk / 16 KiB, at least 4096' }
+        pids: { type: integer, default: 256 }
+        nofile: { type: integer, default: 8192 }
+        tmp: { $ref: '#/components/schemas/Size', description: '/tmp tmpfs size, counts towards memory. Default 64M' }
+        log: { $ref: '#/components/schemas/Size', description: 'Docker log cap. Default 10M' }
+        io_read_bps: { $ref: '#/components/schemas/Size', description: '0 removes the limit' }
+        io_write_bps: { $ref: '#/components/schemas/Size' }
+        io_read_iops: { type: integer }
+        io_write_iops: { type: integer }
+    Install:
+      type: object
+      required: [image, script]
+      properties:
+        image: { type: string, example: 'alpine:3.20' }
+        script: { type: string, description: 'Runs with the data dir at /mnt/server, as the server user, under the server limits' }
+        entrypoint: { type: string, default: sh }
+        timeout: { type: integer, default: 900 }
+    Stop:
+      type: object
+      properties:
+        signal: { type: string, default: SIGTERM }
+        command: { type: string, description: 'Written to stdin instead of sending a signal, e.g. "stop"' }
+        timeout: { type: integer, default: 30, description: 'Seconds before the server is killed' }
+    CreateServer:
+      type: object
+      required: [id, image]
+      properties:
+        id: { type: string }
+        image: { type: string }
+        cmd: { type: array, items: { type: string } }
+        env: { type: object, additionalProperties: { type: string } }
+        user: { type: string, default: '1000:1000' }
+        mount_path: { type: string, default: /home/container }
+        backend: { type: string, enum: [auto, loop, project], default: auto }
+        limits: { $ref: '#/components/schemas/Limits' }
+        install: { $ref: '#/components/schemas/Install' }
+        stop: { $ref: '#/components/schemas/Stop' }
+        start: { type: boolean, default: false, description: Start once installed }
+    UpdateServer:
+      type: object
+      properties:
+        image: { type: string }
+        cmd: { type: array, items: { type: string } }
+        env: { type: object, additionalProperties: { type: string } }
+        limits: { $ref: '#/components/schemas/Limits' }
+        install: { $ref: '#/components/schemas/Install' }
+        stop: { $ref: '#/components/schemas/Stop' }
+    Status:
+      type: string
+      enum: [installing, install_failed, starting, running, offline, crashed]
+    Server:
+      type: object
+      properties:
+        id: { type: string }
+        status: { $ref: '#/components/schemas/Status' }
+        desired: { type: string, enum: [running, stopped] }
+        image: { type: string }
+        cmd: { type: array, items: { type: string } }
+        env: { type: object, additionalProperties: { type: string } }
+        user: { type: string }
+        mount_path: { type: string }
+        limits: { $ref: '#/components/schemas/Limits' }
+        install: { type: [object, 'null'] }
+        stop: { $ref: '#/components/schemas/Stop' }
+        backend: { type: string, enum: [loop, project] }
+        installed: { type: boolean }
+        install_error: { type: [string, 'null'] }
+        crashed: { type: boolean }
+        crashes: { type: integer, description: Crashes in the current window }
+        started_at: { type: [string, 'null'] }
+        exit_code: { type: [integer, 'null'] }
+        oom_killed: { type: boolean }
+        usage:
+          type: [object, 'null']
+          properties:
+            disk: { type: integer }
+            disk_limit: { type: integer }
+            inodes: { type: integer }
+            inodes_limit: { type: integer }
+        notes: { type: array, items: { type: string }, description: 'Only in PATCH responses' }
+    Stats:
+      type: object
+      properties:
+        cpu_percent: { type: number, description: '100 = one full core' }
+        cpu_limit_percent: { type: number }
+        memory: { type: integer }
+        memory_limit: { type: integer }
+        disk: { type: integer }
+        disk_limit: { type: integer }
+        inodes: { type: integer }
+        inodes_limit: { type: integer }
+        pids: { type: integer }
+        pids_limit: { type: integer }
+        net_rx: { type: integer }
+        net_tx: { type: integer }
+        io_read: { type: integer }
+        io_write: { type: integer }
+    Event:
+      type: object
+      description: |
+        Webhook body. Signed with `X-Moat-Signature: sha256=<hex HMAC-SHA256 of the body, keyed with the node token>`.
+      properties:
+        type:
+          type: string
+          enum: [server.created, server.updated, server.deleted, server.status, server.crashed, server.oom, server.error, install.started, install.finished, install.failed]
+        server: { type: string }
+        at: { type: integer }
+        data: { type: object }
+paths:
+  /api/system:
+    get:
+      summary: Node capacity and usage
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { type: string }
+                  cpus: { type: integer }
+                  memory_total: { type: integer }
+                  memory_allocated: { type: integer }
+                  disk_total: { type: integer }
+                  disk_free: { type: integer }
+                  disk_allocated: { type: integer }
+                  backend: { type: [string, 'null'] }
+                  servers: { type: integer }
+                  running: { type: integer }
+  /api/servers:
+    get:
+      summary: List servers
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { servers: { type: array, items: { $ref: '#/components/schemas/Server' } } } }
+    post:
+      summary: Create a server
+      description: Provisions storage and returns immediately; the install script and optional start run in the background and are reported through events.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateServer' }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Server' } } } }
+        '400': { description: Invalid request, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: Already exists }
+        '503': { description: No kernel-enforced disk quota on this node }
+  /api/servers/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      summary: Get a server
+      security: [{ node: [] }]
+      description: 'Server token scope: stats'
+      parameters: [{ $ref: '#/components/parameters/token' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Server' } } } }
+        '404': { description: Not found }
+    patch:
+      summary: Update a server
+      description: CPU, memory, pids and IO apply live. Disk grows online and shrinks only while stopped. Image, cmd, env, nofile, tmp and log apply on the next start.
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateServer' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Server' } } } }
+        '422': { description: Change refused, e.g. shrinking a running server }
+    delete:
+      summary: Delete a server and its data
+      responses:
+        '204': { description: Deleted }
+        '409': { description: Busy }
+  /api/servers/{id}/power:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/wait' }, { $ref: '#/components/parameters/token' }]
+    post:
+      summary: Start, stop, restart or kill
+      description: 'Server token scope: power'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [action], properties: { action: { type: string, enum: [start, stop, restart, kill] } } }
+      responses:
+        '200': { description: Done (wait=true), content: { application/json: { schema: { $ref: '#/components/schemas/Server' } } } }
+        '202': { description: Accepted }
+        '409': { description: Another power action or install is in progress }
+  /api/servers/{id}/command:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    post:
+      summary: Write a line to the server's stdin
+      description: 'Server token scope: command'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [command], properties: { command: { type: string } } }
+      responses:
+        '204': { description: Sent }
+        '400': { description: Multi-line command }
+        '409': { description: Not running }
+  /api/servers/{id}/reinstall:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/wait' }]
+    post:
+      summary: Run the install script again
+      responses:
+        '200': { description: Installed (wait=true) }
+        '202': { description: Accepted }
+        '409': { description: Server is running or busy }
+  /api/servers/{id}/logs:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    get:
+      summary: Recent console output
+      description: 'Server token scope: console'
+      parameters:
+        - { name: lines, in: query, schema: { type: integer, default: 100, maximum: 5000 } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { lines: { type: array, items: { type: string } } } } } } }
+  /api/servers/{id}/install-log:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      summary: Output of the last install
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { installed: { type: boolean }, error: { type: [string, 'null'] }, log: { type: string } } } } } }
+  /api/servers/{id}/stats:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    get:
+      summary: Current resource usage
+      description: 'Server token scope: stats. Takes about 0.5 s to measure CPU.'
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Stats' } } } }
+  /api/servers/{id}/tokens:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    post:
+      summary: Mint a server token for a player
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scopes: { type: array, items: { type: string, enum: [console, command, power, stats] }, description: Defaults to all }
+                ttl: { type: integer, default: 900, minimum: 10, maximum: 86400 }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { token: { type: string }, expires_at: { type: integer }, scopes: { type: array, items: { type: string } } } } } } }
+  /api/servers/{id}/ws:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    get:
+      summary: Live console, status and stats (WebSocket)
+      description: |
+        Server token scope: console. Every frame is JSON `{"event": ..., "data": ...}`.
+
+        From the node: `console` (output chunk, starting with the last 100 lines), `status` (on connect and on change),
+        `stats` (every 2 s, needs the stats scope), any event type from the Event schema for this server, and `error`.
+
+        From the client: `{"event": "command", "data": "say hi"}` (command scope) and
+        `{"event": "power", "data": "restart"}` (power scope).
+      responses:
+        '101': { description: Switching protocols }

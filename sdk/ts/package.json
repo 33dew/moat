@@ -1,0 +1,17 @@
+{
+  "name": "@moat/sdk",
+  "version": "0.1.0",
+  "description": "TypeScript client for the Moat node API",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  }
+}

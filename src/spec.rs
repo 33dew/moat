@@ -84,6 +84,8 @@ pub struct Server {
     pub crashed: bool,
     #[serde(default)]
     pub crashes: Vec<u64>,
+    #[serde(default)]
+    pub install_error: Option<String>,
 }
 
 impl Spec {

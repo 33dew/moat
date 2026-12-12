@@ -148,7 +148,7 @@ impl Layout {
             }
         };
         sys::chown(&data, uid, gid)?;
-        let server = Server { spec: spec.clone(), backend, projid, io_device: sys::block_device_for(&data), data_dir: data.to_string_lossy().into_owned(), container_id: None, desired: Default::default(), installed: false, crashed: false, crashes: Vec::new() };
+        let server = Server { spec: spec.clone(), backend, projid, io_device: sys::block_device_for(&data), data_dir: data.to_string_lossy().into_owned(), container_id: None, desired: Default::default(), installed: false, crashed: false, crashes: Vec::new(), install_error: None };
         self.save(&server)?;
         Ok(server)
     }

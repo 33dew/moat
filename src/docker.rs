@@ -170,12 +170,18 @@ pub async fn attach(d: &Docker, name: &str) -> Result<bollard::container::Attach
     d.attach_container(name, Some(opts)).await.context("attach to container")
 }
 
-pub fn die_events(d: &Docker) -> impl futures_util::Stream<Item = Result<(String, i64), bollard::errors::Error>> + '_ {
-    let filters = HashMap::from([("type".to_string(), vec!["container".to_string()]), ("event".to_string(), vec!["die".to_string()]), ("label".to_string(), vec![LABEL.to_string()])]);
+pub struct ContainerEvent {
+    pub action: String,
+    pub server: String,
+    pub exit_code: i64,
+}
+
+pub fn server_events(d: &Docker) -> impl futures_util::Stream<Item = Result<ContainerEvent, bollard::errors::Error>> + '_ {
+    let filters = HashMap::from([("type".to_string(), vec!["container".to_string()]), ("event".to_string(), vec!["start".to_string(), "die".to_string(), "oom".to_string()]), ("label".to_string(), vec![LABEL.to_string()])]);
     d.events(Some(bollard::query_parameters::EventsOptionsBuilder::new().filters(&filters).build())).map(|r| {
         r.map(|m| {
             let attrs = m.actor.and_then(|a| a.attributes).unwrap_or_default();
-            (attrs.get(LABEL).cloned().unwrap_or_default(), attrs.get("exitCode").and_then(|c| c.parse().ok()).unwrap_or_default())
+            ContainerEvent { action: m.action.unwrap_or_default(), server: attrs.get(LABEL).cloned().unwrap_or_default(), exit_code: attrs.get("exitCode").and_then(|c| c.parse().ok()).unwrap_or_default() }
         })
     })
 }
@@ -229,13 +235,14 @@ pub struct State {
     pub exit_code: i64,
     pub oom_killed: bool,
     pub pid: i64,
+    pub started_at: Option<String>,
 }
 
 pub async fn state(d: &Docker, id: &str) -> Result<Option<State>> {
     match d.inspect_container(id, None).await {
         Ok(r) => {
             let st = r.state.unwrap_or_default();
-            Ok(Some(State { status: st.status.map(|s| s.to_string()).unwrap_or_default(), exit_code: st.exit_code.unwrap_or_default(), oom_killed: st.oom_killed.unwrap_or_default(), pid: st.pid.unwrap_or_default() }))
+            Ok(Some(State { status: st.status.map(|s| s.to_string()).unwrap_or_default(), exit_code: st.exit_code.unwrap_or_default(), oom_killed: st.oom_killed.unwrap_or_default(), pid: st.pid.unwrap_or_default(), started_at: st.started_at }))
         }
         Err(e) if missing(&e) => Ok(None),
         Err(e) => Err(e.into()),
@@ -249,6 +256,15 @@ pub fn cgroup_of(pid: i64) -> Option<String> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     let rel = raw.lines().find_map(|l| l.strip_prefix("0::"))?;
     Some(format!("/sys/fs/cgroup{rel}"))
+}
+
+pub fn follow(d: &Docker, id: &str, since: Option<u64>) -> impl futures_util::Stream<Item = Result<String, bollard::errors::Error>> + use<> {
+    let b = bollard::query_parameters::LogsOptionsBuilder::new().stdout(true).stderr(true).follow(true);
+    let opts = match since {
+        Some(t) => b.since(t as i32).build(),
+        None => b.tail("100").build(),
+    };
+    d.logs(id, Some(opts)).map(|r| r.map(|c| c.to_string()))
 }
 
 pub async fn logs(d: &Docker, id: &str, tail: usize) -> Result<String> {

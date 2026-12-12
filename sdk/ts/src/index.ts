@@ -1,0 +1,343 @@
+export type Size = number | string;
+export type Scope = "console" | "command" | "power" | "stats";
+export type PowerAction = "start" | "stop" | "restart" | "kill";
+export type Status = "installing" | "install_failed" | "starting" | "running" | "offline" | "crashed";
+export type EventType =
+  | "server.created"
+  | "server.updated"
+  | "server.deleted"
+  | "server.status"
+  | "server.crashed"
+  | "server.oom"
+  | "server.error"
+  | "install.started"
+  | "install.finished"
+  | "install.failed";
+
+export interface LimitsInput {
+  cpu?: number;
+  memory?: Size;
+  disk?: Size;
+  inodes?: number;
+  pids?: number;
+  nofile?: number;
+  tmp?: Size;
+  log?: Size;
+  io_read_bps?: Size;
+  io_write_bps?: Size;
+  io_read_iops?: number;
+  io_write_iops?: number;
+}
+
+export interface Limits {
+  cpu: number;
+  memory: number;
+  disk: number;
+  inodes: number;
+  pids: number;
+  nofile: number;
+  tmp: number;
+  log: number;
+  io_read_bps: number | null;
+  io_write_bps: number | null;
+  io_read_iops: number | null;
+  io_write_iops: number | null;
+}
+
+export interface InstallInput {
+  image: string;
+  script: string;
+  entrypoint?: string;
+  timeout?: number;
+}
+
+export interface StopInput {
+  signal?: string;
+  command?: string;
+  timeout?: number;
+}
+
+export interface CreateServer {
+  id: string;
+  image: string;
+  cmd?: string[];
+  env?: Record<string, string>;
+  user?: string;
+  mount_path?: string;
+  backend?: "auto" | "loop" | "project";
+  limits?: LimitsInput;
+  install?: InstallInput;
+  stop?: StopInput;
+  start?: boolean;
+}
+
+export interface UpdateServer {
+  image?: string;
+  cmd?: string[];
+  env?: Record<string, string>;
+  limits?: LimitsInput;
+  install?: InstallInput;
+  stop?: StopInput;
+}
+
+export interface Server {
+  id: string;
+  status: Status;
+  desired: "running" | "stopped";
+  image: string;
+  cmd: string[];
+  env: Record<string, string>;
+  user: string;
+  mount_path: string;
+  limits: Limits;
+  install: { image: string; entrypoint: string; timeout: number } | null;
+  stop: { signal: string; command: string | null; timeout: number };
+  backend: "loop" | "project";
+  installed: boolean;
+  install_error: string | null;
+  crashed: boolean;
+  crashes: number;
+  started_at: string | null;
+  exit_code: number | null;
+  oom_killed: boolean;
+  usage: { disk: number; disk_limit: number; inodes: number; inodes_limit: number } | null;
+  notes?: string[];
+}
+
+export interface Stats {
+  cpu_percent: number;
+  cpu_limit_percent: number;
+  memory: number;
+  memory_limit: number;
+  disk: number;
+  disk_limit: number;
+  inodes: number;
+  inodes_limit: number;
+  pids: number;
+  pids_limit: number;
+  net_rx: number;
+  net_tx: number;
+  io_read: number;
+  io_write: number;
+}
+
+export interface System {
+  version: string;
+  cpus: number;
+  memory_total: number;
+  memory_allocated: number;
+  disk_total: number | null;
+  disk_free: number | null;
+  disk_allocated: number;
+  backend: "loop" | "project" | null;
+  servers: number;
+  running: number;
+}
+
+export interface IssuedToken {
+  token: string;
+  expires_at: number;
+  scopes: Scope[];
+}
+
+export interface MoatEvent {
+  type: EventType;
+  server: string;
+  at: number;
+  data: Record<string, unknown>;
+}
+
+export class MoatError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+    this.name = "MoatError";
+  }
+}
+
+export interface ClientOptions {
+  url: string;
+  token: string;
+  fetch?: typeof fetch;
+}
+
+export class Moat {
+  readonly url: string;
+  private token: string;
+  private fetcher: typeof fetch;
+
+  constructor(opts: ClientOptions) {
+    this.url = opts.url.replace(/\/+$/, "");
+    this.token = opts.token;
+    this.fetcher = opts.fetch ?? globalThis.fetch.bind(globalThis);
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const res = await this.fetcher(this.url + path, {
+      method,
+      headers: {
+        authorization: `Bearer ${this.token}`,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    const json = text ? JSON.parse(text) : undefined;
+    if (!res.ok) throw new MoatError(res.status, json?.error ?? res.statusText);
+    return json as T;
+  }
+
+  private static id(id: string): string {
+    return encodeURIComponent(id);
+  }
+
+  system(): Promise<System> {
+    return this.request("GET", "/api/system");
+  }
+
+  async list(): Promise<Server[]> {
+    return (await this.request<{ servers: Server[] }>("GET", "/api/servers")).servers;
+  }
+
+  get(id: string): Promise<Server> {
+    return this.request("GET", `/api/servers/${Moat.id(id)}`);
+  }
+
+  create(spec: CreateServer): Promise<Server> {
+    return this.request("POST", "/api/servers", spec);
+  }
+
+  update(id: string, patch: UpdateServer): Promise<Server> {
+    return this.request("PATCH", `/api/servers/${Moat.id(id)}`, patch);
+  }
+
+  async delete(id: string): Promise<void> {
+    await this.request("DELETE", `/api/servers/${Moat.id(id)}`);
+  }
+
+  power(id: string, action: PowerAction, opts: { wait: true }): Promise<Server>;
+  power(id: string, action: PowerAction, opts?: { wait?: false }): Promise<{ accepted: true }>;
+  power(id: string, action: PowerAction, opts: { wait?: boolean } = {}): Promise<Server | { accepted: true }> {
+    return this.request("POST", `/api/servers/${Moat.id(id)}/power${opts.wait ? "?wait=true" : ""}`, { action });
+  }
+
+  start(id: string): Promise<Server> {
+    return this.power(id, "start", { wait: true });
+  }
+
+  stop(id: string): Promise<Server> {
+    return this.power(id, "stop", { wait: true });
+  }
+
+  restart(id: string): Promise<Server> {
+    return this.power(id, "restart", { wait: true });
+  }
+
+  kill(id: string): Promise<Server> {
+    return this.power(id, "kill", { wait: true });
+  }
+
+  async command(id: string, command: string): Promise<void> {
+    await this.request("POST", `/api/servers/${Moat.id(id)}/command`, { command });
+  }
+
+  reinstall(id: string, opts: { wait?: boolean } = {}): Promise<{ installed: true } | { accepted: true }> {
+    return this.request("POST", `/api/servers/${Moat.id(id)}/reinstall${opts.wait ? "?wait=true" : ""}`);
+  }
+
+  async logs(id: string, lines = 100): Promise<string[]> {
+    return (await this.request<{ lines: string[] }>("GET", `/api/servers/${Moat.id(id)}/logs?lines=${lines}`)).lines;
+  }
+
+  installLog(id: string): Promise<{ installed: boolean; error: string | null; log: string }> {
+    return this.request("GET", `/api/servers/${Moat.id(id)}/install-log`);
+  }
+
+  stats(id: string): Promise<Stats> {
+    return this.request("GET", `/api/servers/${Moat.id(id)}/stats`);
+  }
+
+  issueToken(id: string, opts: { scopes?: Scope[]; ttl?: number } = {}): Promise<IssuedToken> {
+    return this.request("POST", `/api/servers/${Moat.id(id)}/tokens`, opts);
+  }
+
+  consoleUrl(id: string, token: string = this.token): string {
+    const base = this.url.replace(/^http/, "ws");
+    return `${base}/api/servers/${Moat.id(id)}/ws?token=${encodeURIComponent(token)}`;
+  }
+
+  console(id: string, handlers: ConsoleHandlers = {}, token?: string): Console {
+    return new Console(this.consoleUrl(id, token), handlers);
+  }
+}
+
+export interface ConsoleHandlers {
+  open?: () => void;
+  output?: (chunk: string) => void;
+  status?: (status: Status) => void;
+  stats?: (stats: Stats) => void;
+  event?: (type: EventType, data: Record<string, unknown>) => void;
+  error?: (message: string) => void;
+  close?: (code: number, reason: string) => void;
+}
+
+export class Console {
+  readonly socket: WebSocket;
+
+  constructor(url: string, handlers: ConsoleHandlers) {
+    this.socket = new WebSocket(url);
+    this.socket.addEventListener("open", () => handlers.open?.());
+    this.socket.addEventListener("close", (e) => handlers.close?.(e.code, e.reason));
+    this.socket.addEventListener("message", (e) => {
+      if (typeof e.data !== "string") return;
+      let frame: { event: string; data: unknown };
+      try {
+        frame = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      switch (frame.event) {
+        case "console":
+          handlers.output?.(frame.data as string);
+          break;
+        case "status":
+          handlers.status?.(frame.data as Status);
+          break;
+        case "stats":
+          handlers.stats?.(frame.data as Stats);
+          break;
+        case "error":
+          handlers.error?.(String(frame.data));
+          break;
+        default:
+          handlers.event?.(frame.event as EventType, frame.data as Record<string, unknown>);
+      }
+    });
+  }
+
+  send(command: string): void {
+    this.socket.send(JSON.stringify({ event: "command", data: command }));
+  }
+
+  power(action: PowerAction): void {
+    this.socket.send(JSON.stringify({ event: "power", data: action }));
+  }
+
+  close(): void {
+    this.socket.close();
+  }
+}
+
+export async function verifyWebhook(body: string | Uint8Array, signature: string | null | undefined, nodeToken: string): Promise<MoatEvent | null> {
+  if (!signature?.startsWith("sha256=")) return null;
+  const enc = new TextEncoder();
+  const bytes = typeof body === "string" ? enc.encode(body) : new Uint8Array(body);
+  const key = await crypto.subtle.importKey("raw", enc.encode(nodeToken), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, bytes));
+  const expected = Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
+  const given = signature.slice(7).toLowerCase();
+  if (given.length !== expected.length) return null;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ given.charCodeAt(i);
+  if (diff !== 0) return null;
+  return JSON.parse(typeof body === "string" ? body : new TextDecoder().decode(body)) as MoatEvent;
+}

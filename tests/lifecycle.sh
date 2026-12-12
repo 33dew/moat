@@ -48,7 +48,7 @@ st=$(field $ID state)
 case "$st" in *"exit 0"*) moat logs $ID --tail 5 | grep -q bye && ok stop-command "server printed 'bye' and exited 0" || bad stop-command "$st" ;; *) bad stop-command "$st" ;; esac
 
 echo "-- crash restart: the daemon restarts crashed servers and gives up after 3 crashes"
-moat daemon --max-crashes 3 --crash-window 120 > /tmp/moat-daemon.log 2>&1 &
+moat daemon --no-api --max-crashes 3 --crash-window 120 > /tmp/moat-daemon.log 2>&1 &
 DPID=$!
 sleep 1
 moat start $ID >/dev/null; wait_log $ID ready
