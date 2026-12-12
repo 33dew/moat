@@ -1,5 +1,5 @@
 export type Size = number | string;
-export type Scope = "console" | "command" | "power" | "stats" | "files" | "files.read";
+export type Scope = "console" | "command" | "power" | "stats" | "files" | "files.read" | "backups";
 export type PowerAction = "start" | "stop" | "restart" | "kill";
 export type Status = "installing" | "install_failed" | "starting" | "running" | "offline" | "crashed";
 export type EventType =
@@ -15,7 +15,14 @@ export type EventType =
   | "install.failed"
   | "site.certificate_issued"
   | "site.certificate_failed"
-  | "site.certificate_installed";
+  | "site.certificate_installed"
+  | "backup.started"
+  | "backup.completed"
+  | "backup.failed"
+  | "backup.deleted"
+  | "restore.started"
+  | "restore.completed"
+  | "restore.failed";
 
 export interface LimitsInput {
   cpu?: number;
@@ -32,6 +39,8 @@ export interface LimitsInput {
   io_write_iops?: number;
   net_in_bps?: Size;
   net_out_bps?: Size;
+  backups?: number;
+  backup_space?: Size;
 }
 
 export type Protocol = "tcp" | "udp" | "both";
@@ -81,6 +90,8 @@ export interface Limits {
   io_write_iops: number | null;
   net_in_bps: number | null;
   net_out_bps: number | null;
+  backups: number;
+  backup_space: number | null;
 }
 
 export interface InstallInput {
@@ -165,6 +176,54 @@ export interface Stats {
   net_tx: number;
   io_read: number;
   io_write: number;
+}
+
+export interface HistoryPoint {
+  t: number;
+  cpu: number;
+  memory: number;
+  disk: number;
+  pids: number;
+  net_rx: number;
+  net_tx: number;
+  io_read: number;
+  io_write: number;
+}
+
+export interface History {
+  range: "1h" | "24h";
+  interval: number;
+  points: HistoryPoint[];
+}
+
+export type BackupStatus = "creating" | "ok" | "failed";
+
+export interface Backup {
+  id: string;
+  name: string;
+  status: BackupStatus;
+  storage: "local" | "s3";
+  created_at: number;
+  completed_at: number | null;
+  size: number;
+  sha256: string | null;
+  locked: boolean;
+  ignore: string[];
+  error: string | null;
+}
+
+export interface BackupList {
+  backups: Backup[];
+  limit: number;
+  space_used: number;
+  space_limit: number;
+}
+
+export interface CreateBackup {
+  name?: string;
+  ignore?: string[];
+  locked?: boolean;
+  rotate?: boolean;
 }
 
 export interface System {
@@ -333,6 +392,53 @@ export class Moat {
 
   stats(id: string): Promise<Stats> {
     return this.request("GET", `/api/servers/${Moat.id(id)}/stats`);
+  }
+
+  history(id: string, range: "1h" | "24h" = "1h"): Promise<History> {
+    return this.request("GET", `/api/servers/${Moat.id(id)}/stats/history?range=${range}`);
+  }
+
+  private backupPath(id: string, rest = ""): string {
+    return `/api/servers/${Moat.id(id)}/backups${rest}`;
+  }
+
+  backups(id: string): Promise<BackupList> {
+    return this.request("GET", this.backupPath(id));
+  }
+
+  createBackup(id: string, opts: CreateBackup & { wait?: boolean } = {}): Promise<Backup> {
+    const { wait, ...body } = opts;
+    return this.request("POST", this.backupPath(id, wait ? "?wait=true" : ""), body);
+  }
+
+  backup(id: string, bid: string): Promise<Backup> {
+    return this.request("GET", this.backupPath(id, `/${encodeURIComponent(bid)}`));
+  }
+
+  updateBackup(id: string, bid: string, patch: { name?: string; locked?: boolean }): Promise<Backup> {
+    return this.request("PATCH", this.backupPath(id, `/${encodeURIComponent(bid)}`), patch);
+  }
+
+  async deleteBackup(id: string, bid: string, opts: { force?: boolean } = {}): Promise<void> {
+    await this.request("DELETE", this.backupPath(id, `/${encodeURIComponent(bid)}${opts.force ? "?force=true" : ""}`));
+  }
+
+  downloadBackup(id: string, bid: string): Promise<Response> {
+    return this.raw("GET", this.backupPath(id, `/${encodeURIComponent(bid)}/download`));
+  }
+
+  backupDownloadUrl(id: string, bid: string, token: string): string {
+    return `${this.url}${this.backupPath(id, `/${encodeURIComponent(bid)}/download?token=${encodeURIComponent(token)}`)}`;
+  }
+
+  restoreBackup(id: string, bid: string, opts: { truncate?: boolean; wait: true }): Promise<{ restored: number; skipped: number }>;
+  restoreBackup(id: string, bid: string, opts?: { truncate?: boolean; wait?: false }): Promise<{ accepted: true }>;
+  restoreBackup(id: string, bid: string, opts: { truncate?: boolean; wait?: boolean } = {}): Promise<{ restored: number; skipped: number } | { accepted: true }> {
+    return this.request("POST", this.backupPath(id, `/${encodeURIComponent(bid)}/restore${opts.wait ? "?wait=true" : ""}`), { truncate: !!opts.truncate });
+  }
+
+  async prometheus(): Promise<string> {
+    return (await this.raw("GET", "/metrics")).text();
   }
 
   issueToken(id: string, opts: { scopes?: Scope[]; ttl?: number } = {}): Promise<IssuedToken> {

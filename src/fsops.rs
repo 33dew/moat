@@ -351,6 +351,116 @@ fn decompress(archive: &Path, dest: &Path) -> R<Value> {
     Ok(json!({ "path": dest, "extracted": n, "skipped": skipped }))
 }
 
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    match (p.first(), s.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) if p.get(1) == Some(&b'*') => {
+            let rest = if p.get(2) == Some(&b'/') { &p[3..] } else { &p[2..] };
+            (0..=s.len()).any(|i| glob(rest, &s[i..]))
+        }
+        (Some(b'*'), _) => glob(&p[1..], s) || (!s.is_empty() && s[0] != b'/' && glob(p, &s[1..])),
+        (Some(b'?'), Some(c)) if *c != b'/' => glob(&p[1..], &s[1..]),
+        (Some(a), Some(b)) if a == b => glob(&p[1..], &s[1..]),
+        _ => false,
+    }
+}
+
+pub fn ignored(rel: &str, is_dir: bool, patterns: &[String]) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let mut hit = false;
+    for raw in patterns {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let (neg, pat) = match raw.strip_prefix('!') {
+            Some(p) => (true, p),
+            None => (false, raw),
+        };
+        let dir_only = pat.ends_with('/');
+        let pat = pat.trim_end_matches('/');
+        if dir_only && !is_dir {
+            continue;
+        }
+        let anchored = pat.contains('/');
+        let pat = pat.trim_start_matches('/');
+        let m = if anchored { glob(pat.as_bytes(), rel.as_bytes()) } else { glob(pat.as_bytes(), base.as_bytes()) };
+        if m {
+            hit = !neg;
+        }
+    }
+    hit
+}
+
+fn backup(extra: &[String]) -> R<Value> {
+    let mut patterns: Vec<String> = std::fs::read_to_string("/.moatignore").map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default();
+    patterns.extend(extra.iter().cloned());
+    let out = io::BufWriter::with_capacity(256 * 1024, io::stdout().lock());
+    let gz = flate2::write::GzEncoder::new(out, flate2::Compression::new(3));
+    let mut t = tar::Builder::new(gz);
+    t.follow_symlinks(false);
+    let mut stack = vec![PathBuf::from("/")];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            let rel = path.strip_prefix("/").unwrap_or(&path).to_string_lossy().into_owned();
+            let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".moat-upload") || name.ends_with(".moat-tmp") || ignored(&rel, m.is_dir(), &patterns) {
+                continue;
+            }
+            if m.is_dir() {
+                t.append_dir(&rel, &path)?;
+                stack.push(path);
+            } else if m.is_file() || m.file_type().is_symlink() {
+                match t.append_path_with_name(&path, &rel) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    t.into_inner()?.finish()?.flush()?;
+    Ok(Value::Null)
+}
+
+fn restore(truncate: bool) -> R<Value> {
+    if truncate {
+        for e in std::fs::read_dir("/")? {
+            let p = e?.path();
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p)?,
+                Ok(_) => std::fs::remove_file(&p)?,
+                Err(_) => {}
+            }
+        }
+    }
+    let mut t = tar::Archive::new(flate2::read::GzDecoder::new(io::BufReader::with_capacity(256 * 1024, io::stdin().lock())));
+    t.set_preserve_permissions(true);
+    t.set_preserve_ownerships(false);
+    t.set_unpack_xattrs(false);
+    t.set_overwrite(true);
+    let (mut n, mut skipped) = (0u64, 0u64);
+    for e in t.entries()? {
+        let mut e = e?;
+        let ty = e.header().entry_type();
+        if !(ty.is_file() || ty.is_dir() || ty.is_symlink()) {
+            skipped += 1;
+            continue;
+        }
+        match e.unpack_in("/") {
+            Ok(true) => n += 1,
+            Ok(false) => skipped += 1,
+            Err(e) if e.raw_os_error().is_none() => skipped += 1,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(json!({ "restored": n, "skipped": skipped }))
+}
+
 fn run_op(args: &[String]) -> R<Value> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
@@ -364,6 +474,8 @@ fn run_op(args: &[String]) -> R<Value> {
         ["chmod", mode, p] => chmod(mode, &arg(p)),
         ["compress", dest, paths @ ..] if !paths.is_empty() => compress(&arg(dest), &paths.iter().map(|p| arg(p)).collect::<Vec<_>>()),
         ["decompress", archive, dest] => decompress(&arg(archive), &arg(dest)),
+        ["backup", ignore @ ..] => backup(&ignore.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+        ["restore", mode] => restore(*mode == "truncate"),
         _ => Err(fail(400, "unknown file operation")),
     }
 }
@@ -389,7 +501,7 @@ pub fn main(args: Vec<String>) -> i32 {
     }
     match run_op(rest) {
         Ok(v) => {
-            if !v.is_null() || rest.first().map(String::as_str) != Some("read") {
+            if !v.is_null() || !matches!(rest.first().map(String::as_str), Some("read" | "backup")) {
                 println!("{v}");
             }
             0
@@ -694,6 +806,19 @@ mod sftp {
 mod tests {
     use super::clean;
     use std::path::Path;
+
+    #[test]
+    fn ignore_patterns() {
+        let p: Vec<String> = ["logs/", "*.log", "/cache", "!keep.log", "world/**/region"].iter().map(|s| s.to_string()).collect();
+        assert!(super::ignored("logs", true, &p));
+        assert!(!super::ignored("logs", false, &p));
+        assert!(super::ignored("plugins/a/debug.log", false, &p));
+        assert!(!super::ignored("keep.log", false, &p));
+        assert!(super::ignored("cache", true, &p));
+        assert!(!super::ignored("plugins/cache", true, &p));
+        assert!(super::ignored("world/dim/x/region", true, &p));
+        assert!(!super::ignored("server.jar", false, &p));
+    }
 
     #[test]
     fn clean_stays_under_root() {

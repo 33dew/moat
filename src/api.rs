@@ -29,6 +29,7 @@ pub struct App {
     pub busy: Mutex<HashSet<String>>,
     pub proxy: Option<Arc<crate::proxy::Proxy>>,
     pub net_lock: tokio::sync::Mutex<()>,
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 type St = State<Arc<App>>;
@@ -76,7 +77,7 @@ pub(crate) fn authorize(app: &App, headers: &HeaderMap, q: &TokenQuery, server: 
     }
 }
 
-fn node_only(app: &App, headers: &HeaderMap) -> R<()> {
+pub(crate) fn node_only(app: &App, headers: &HeaderMap) -> R<()> {
     authorize(app, headers, &TokenQuery::default(), None, None).map(|_| ())
 }
 
@@ -96,7 +97,7 @@ fn busy(app: &App, id: &str) -> bool {
     app.busy.lock().unwrap().contains(id)
 }
 
-struct BusyGuard(Arc<App>, String);
+pub(crate) struct BusyGuard(Arc<App>, String);
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
@@ -104,7 +105,7 @@ impl Drop for BusyGuard {
     }
 }
 
-fn mark_busy(app: &Arc<App>, id: &str) -> R<BusyGuard> {
+pub(crate) fn mark_busy(app: &Arc<App>, id: &str) -> R<BusyGuard> {
     if !app.busy.lock().unwrap().insert(id.to_string()) {
         return Err(err(StatusCode::CONFLICT, format!("{id} is busy (installing or changing power state)")));
     }
@@ -195,6 +196,8 @@ struct LimitsIn {
     io_write_iops: Option<u64>,
     net_in_bps: Option<SizeIn>,
     net_out_bps: Option<SizeIn>,
+    backups: Option<u32>,
+    backup_space: Option<SizeIn>,
 }
 
 fn nonzero(v: Option<u64>, cur: Option<u64>) -> Option<u64> {
@@ -241,6 +244,10 @@ impl LimitsIn {
         l.io_write_iops = nonzero(self.io_write_iops, l.io_write_iops);
         l.net_in_bps = nonzero(sz(&self.net_in_bps)?, l.net_in_bps);
         l.net_out_bps = nonzero(sz(&self.net_out_bps)?, l.net_out_bps);
+        if let Some(v) = self.backups {
+            l.backups = v;
+        }
+        l.backup_space = nonzero(sz(&self.backup_space)?, l.backup_space);
         crate::validate(&l)?;
         Ok(l)
     }
@@ -248,7 +255,7 @@ impl LimitsIn {
 
 pub fn default_limits() -> Limits {
     let disk = 1 << 30;
-    Limits { cpu: 1.0, memory: 512 << 20, disk, inodes: crate::default_inodes(disk), pids: 256, nofile: 8192, tmp: 64 << 20, log: 10 << 20, io_read_bps: None, io_write_bps: None, io_read_iops: None, io_write_iops: None, net_in_bps: None, net_out_bps: None }
+    Limits { cpu: 1.0, memory: 512 << 20, disk, inodes: crate::default_inodes(disk), pids: 256, nofile: 8192, tmp: 64 << 20, log: 10 << 20, io_read_bps: None, io_write_bps: None, io_read_iops: None, io_write_iops: None, net_in_bps: None, net_out_bps: None, backups: 3, backup_space: None }
 }
 
 #[derive(Deserialize)]
@@ -514,14 +521,27 @@ async fn patch(State(app): St, Path(id): Path<String>, headers: HeaderMap, Json(
     Ok(Json(v))
 }
 
-async fn delete(State(app): St, Path(id): Path<String>, headers: HeaderMap) -> R<StatusCode> {
+#[derive(Deserialize, Default)]
+struct DeleteQuery {
+    #[serde(default)]
+    keep_backups: bool,
+}
+
+async fn delete(State(app): St, Path(id): Path<String>, headers: HeaderMap, Query(q): Query<DeleteQuery>) -> R<StatusCode> {
     node_only(&app, &headers)?;
     let _g = lock(&app, &id).await?;
     let s = load(&app, &id)?;
     if busy(&app, &id) {
         return Err(err(StatusCode::CONFLICT, format!("{id} is busy")));
     }
+    let store = crate::backups::Store { layout: &app.layout, cfg: &app.cfg };
+    if store.list(&id).iter().any(|b| b.status == crate::backups::Status::Creating) {
+        return Err(err(StatusCode::CONFLICT, format!("a backup of {id} is running")));
+    }
     server::destroy(&app.layout, &app.docker, &s).await?;
+    if !q.keep_backups {
+        store.purge(&id).await?;
+    }
     app.bus.publish("server.deleted", &id, Value::Null);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -868,5 +888,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/servers/{id}/sites", get(sites))
         .route("/api/servers/{id}/sites/{domain}/certificate", axum::routing::put(put_cert))
         .merge(crate::files::routes())
+        .merge(crate::backup_api::routes())
         .with_state(app)
 }

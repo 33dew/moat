@@ -103,6 +103,21 @@ await moat.delete(ID).catch(() => {});
 }
 
 {
+  const b = await moat.createBackup(ID, { name: 'sdk', ignore: ['*.zip'], wait: true });
+  await moat.deleteFiles(ID, ['/cfg']);
+  const r = await moat.restoreBackup(ID, b.id, { wait: true });
+  const back = await moat.readFile(ID, '/cfg/app.json');
+  const locked = await moat.updateBackup(ID, b.id, { locked: true });
+  let refused = null;
+  try { await moat.deleteBackup(ID, b.id); } catch (e) { refused = e.status; }
+  const bytes = (await (await moat.downloadBackup(ID, b.id)).arrayBuffer()).byteLength;
+  await moat.deleteBackup(ID, b.id, { force: true });
+  const list = await moat.backups(ID);
+  const h = await moat.history(ID, '1h');
+  check(b.status === 'ok' && r.restored > 0 && back === '{"a":1}' && locked.locked && refused === 409 && bytes === b.size && list.backups.length === 0 && h.interval === 10, 'backups-and-history', `backup ${b.size} B, restored ${r.restored} entries, locked delete -> ${refused}, download ${bytes} B, history ${h.points.length} points`, JSON.stringify({ b, r, back, refused, bytes, list, h: h.interval }));
+}
+
+{
   await moat.delete(ID);
   let gone = null;
   try { await moat.get(ID); } catch (e) { gone = e.status; }

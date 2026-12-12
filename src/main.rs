@@ -1,4 +1,6 @@
 mod api;
+mod backup_api;
+mod backups;
 mod auth;
 mod config;
 mod daemon;
@@ -8,8 +10,10 @@ mod files;
 mod fsops;
 mod host;
 mod jail;
+mod metrics;
 mod net;
 mod proxy;
+mod s3;
 mod server;
 mod sftp;
 mod size;
@@ -75,6 +79,20 @@ enum Cmd {
         line: Vec<String>,
     },
     Console { id: String },
+    Backup {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        ignore: Vec<String>,
+    },
+    Backups { id: String },
+    Restore {
+        id: String,
+        backup: String,
+        #[arg(long)]
+        truncate: bool,
+    },
     Daemon(Box<DaemonArgs>),
     Token {
         #[arg(long)]
@@ -349,9 +367,43 @@ async fn run(cli: Cli) -> Result<()> {
             let _g = layout.lock(&id)?;
             let s = layout.load(&id)?;
             server::destroy(&layout, &docker::connect()?, &s).await?;
+            let (cfg, _) = config::load_or_create(&layout.root)?;
+            backups::Store { layout: &layout, cfg: &cfg }.purge(&id).await?;
             println!("removed {id}");
         }
         Cmd::Status { id } => status(&layout, &id).await?,
+        Cmd::Backup { id, name, ignore } => {
+            let s = layout.load(&id)?;
+            let (cfg, _) = config::load_or_create(&layout.root)?;
+            let store = backups::Store { layout: &layout, cfg: &cfg };
+            let (b, _) = store.begin(&s, name, ignore, false, false).map_err(|(_, m)| anyhow::anyhow!(m))?;
+            store.update(&id, &b)?;
+            let done = store.run(&s, b).await?;
+            match done.status {
+                backups::Status::Ok => println!("backup {} of {id}: {} ({})", done.id, size::human(done.size), done.storage),
+                _ => bail!("backup failed: {}", done.error.unwrap_or_default()),
+            }
+        }
+        Cmd::Backups { id } => {
+            let (cfg, _) = config::load_or_create(&layout.root)?;
+            let list = backups::Store { layout: &layout, cfg: &cfg }.list(&id);
+            for b in list {
+                println!("{:<20} {:<9} {:>10} {:<6} {}{}", b.id, format!("{:?}", b.status).to_lowercase(), size::human(b.size), b.storage, b.name, if b.locked { " (locked)" } else { "" });
+            }
+        }
+        Cmd::Restore { id, backup, truncate } => {
+            let _g = layout.lock(&id)?;
+            let s = layout.load(&id)?;
+            if server::is_running(&docker::connect()?, &id).await? {
+                bail!("stop {id} before restoring");
+            }
+            layout.ensure_mounted(&s)?;
+            let (cfg, _) = config::load_or_create(&layout.root)?;
+            let store = backups::Store { layout: &layout, cfg: &cfg };
+            let b = store.get(&id, &backup).ok_or_else(|| anyhow::anyhow!("backup {backup} not found"))?;
+            let v = store.restore(&s, &b, truncate).await?;
+            println!("restored {} entries from {backup} into {id}", v["restored"]);
+        }
         Cmd::List => {
             let d = docker::connect()?;
             for s in layout.load_all()? {
@@ -544,6 +596,9 @@ fn validate(l: &Limits) -> Result<()> {
     if l.pids < 8 {
         bail!("pids must be at least 8");
     }
+    if l.backups > 1000 {
+        bail!("backups must be at most 1000");
+    }
     Ok(())
 }
 
@@ -580,6 +635,8 @@ async fn create(layout: &Layout, a: CreateArgs) -> Result<()> {
         io_write_iops: a.iops_write,
         net_in_bps: opt_size(&a.net_in)?.filter(|v| *v > 0),
         net_out_bps: opt_size(&a.net_out)?.filter(|v| *v > 0),
+        backups: 3,
+        backup_space: None,
     };
     validate(&limits)?;
     let want = a.ports.iter().map(|p| parse_port(p)).collect::<Result<Vec<_>>>()?;

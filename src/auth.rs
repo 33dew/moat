@@ -7,7 +7,7 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const SCOPES: [&str; 6] = ["console", "command", "power", "stats", "files", "files.read"];
+pub const SCOPES: [&str; 7] = ["console", "command", "power", "stats", "files", "files.read", "backups"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Claims {

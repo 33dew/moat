@@ -80,6 +80,8 @@ components:
         io_write_iops: { type: integer }
         net_in_bps: { $ref: '#/components/schemas/Size', description: 'Download bandwidth of the server (bytes/s), applied live. 0 removes the limit' }
         net_out_bps: { $ref: '#/components/schemas/Size', description: 'Upload bandwidth of the server (bytes/s), applied live. 0 removes the limit' }
+        backups: { type: integer, default: 3, maximum: 1000, description: 'How many backups the server may keep. 0 disables backups' }
+        backup_space: { $ref: '#/components/schemas/Size', description: 'Total size of all backups of the server. Default: the disk limit' }
     PortInput:
       type: object
       description: 'Omit host to get a free port from the node range (default 25565-28000). container defaults to host.'
@@ -216,6 +218,32 @@ components:
         gid: { type: integer }
         modified: { type: integer }
         target: { type: [string, 'null'], description: Only for symlinks }
+    Backup:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        status: { type: string, enum: [creating, ok, failed] }
+        storage: { type: string, enum: [local, s3] }
+        created_at: { type: integer }
+        completed_at: { type: [integer, 'null'] }
+        size: { type: integer, description: Size of the tar.gz in bytes }
+        sha256: { type: [string, 'null'], description: Checked again on restore }
+        locked: { type: boolean, description: 'Locked backups are never rotated and need force=true to delete' }
+        ignore: { type: array, items: { type: string } }
+        error: { type: [string, 'null'] }
+    HistoryPoint:
+      type: object
+      properties:
+        t: { type: integer, description: Unix time }
+        cpu: { type: number, description: '100 = one full core' }
+        memory: { type: integer }
+        disk: { type: integer }
+        pids: { type: integer }
+        net_rx: { type: number, description: bytes/s }
+        net_tx: { type: number, description: bytes/s }
+        io_read: { type: number, description: bytes/s }
+        io_write: { type: number, description: bytes/s }
     Event:
       type: object
       description: |
@@ -223,7 +251,7 @@ components:
       properties:
         type:
           type: string
-          enum: [server.created, server.updated, server.deleted, server.status, server.crashed, server.oom, server.error, install.started, install.finished, install.failed, site.certificate_issued, site.certificate_failed, site.certificate_installed]
+          enum: [server.created, server.updated, server.deleted, server.status, server.crashed, server.oom, server.error, install.started, install.finished, install.failed, site.certificate_issued, site.certificate_failed, site.certificate_installed, backup.started, backup.completed, backup.failed, backup.deleted, restore.started, restore.completed, restore.failed]
         server: { type: string }
         at: { type: integer }
         data: { type: object }
@@ -364,7 +392,7 @@ paths:
             schema:
               type: object
               properties:
-                scopes: { type: array, items: { type: string, enum: [console, command, power, stats, files, files.read] }, description: Defaults to all }
+                scopes: { type: array, items: { type: string, enum: [console, command, power, stats, files, files.read, backups] }, description: Defaults to all }
                 ttl: { type: integer, default: 900, minimum: 10, maximum: 86400 }
       responses:
         '200': { description: OK, content: { application/json: { schema: { type: object, properties: { token: { type: string }, expires_at: { type: integer }, scopes: { type: array, items: { type: string } } } } } } }
@@ -475,6 +503,108 @@ paths:
             schema: { type: object, required: [path], properties: { path: { type: string }, dest: { type: string, description: Defaults to the archive's directory } } }
       responses:
         '200': { description: 'Extracted. Entries that would leave the destination, devices and zip symlinks are skipped', content: { application/json: { schema: { type: object, properties: { path: { type: string }, extracted: { type: integer }, skipped: { type: integer } } } } } }
+  /api/servers/{id}/stats/history:
+    parameters:
+      - { $ref: '#/components/parameters/id' }
+      - { $ref: '#/components/parameters/token' }
+      - { name: range, in: query, schema: { type: string, enum: [1h, 24h], default: 1h } }
+    get:
+      summary: Resource usage history
+      description: 'Server token scope: stats. 1h has a point every 10 s, 24h a point every 5 min (averaged). History lives in memory and starts empty after a daemon restart.'
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { range: { type: string }, interval: { type: integer, description: Seconds between points }, points: { type: array, items: { $ref: '#/components/schemas/HistoryPoint' } } } } } } }
+  /api/servers/{id}/backups:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    get:
+      summary: List backups, newest first
+      description: 'Server token scope: backups'
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { backups: { type: array, items: { $ref: '#/components/schemas/Backup' } }, limit: { type: integer }, space_used: { type: integer }, space_limit: { type: integer } } } } } }
+    post:
+      summary: Create a backup
+      description: |
+        Server token scope: backups. The data directory is archived as tar.gz by a jailed helper while the
+        server keeps running, and stored on the node or in S3 (`s3` in config.json). Paths matching `ignore`
+        or the patterns in `/.moatignore` are skipped (gitignore syntax: `*`, `?`, `**`, `!negation`,
+        trailing `/` for directories, leading `/` to anchor).
+      parameters: [{ $ref: '#/components/parameters/wait' }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, description: Defaults to the date }
+                ignore: { type: array, items: { type: string }, example: [logs/, '*.tmp'] }
+                locked: { type: boolean, default: false }
+                rotate: { type: boolean, default: false, description: 'At the count limit, delete the oldest unlocked backup instead of failing' }
+      responses:
+        '202': { description: Started, content: { application/json: { schema: { $ref: '#/components/schemas/Backup' } } } }
+        '200': { description: 'Completed (wait=true)', content: { application/json: { schema: { $ref: '#/components/schemas/Backup' } } } }
+        '409': { description: 'Another backup is running, backups are disabled, or the count or space limit is reached' }
+        '422': { description: 'Failed (wait=true); the body is the failed Backup' }
+  /api/servers/{id}/backups/{bid}:
+    parameters:
+      - { $ref: '#/components/parameters/id' }
+      - { name: bid, in: path, required: true, schema: { type: string } }
+      - { $ref: '#/components/parameters/token' }
+    get:
+      summary: Get a backup
+      description: 'Server token scope: backups'
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Backup' } } } }
+        '404': { description: Not found }
+    patch:
+      summary: Rename or lock a backup
+      description: 'Server token scope: backups'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, properties: { name: { type: string }, locked: { type: boolean } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Backup' } } } }
+    delete:
+      summary: Delete a backup
+      description: 'Server token scope: backups'
+      parameters:
+        - { name: force, in: query, description: Delete even if locked, schema: { type: boolean, default: false } }
+      responses:
+        '204': { description: Deleted }
+        '409': { description: 'Still being created, or locked without force' }
+  /api/servers/{id}/backups/{bid}/download:
+    parameters:
+      - { $ref: '#/components/parameters/id' }
+      - { name: bid, in: path, required: true, schema: { type: string } }
+      - { $ref: '#/components/parameters/token' }
+    get:
+      summary: Download a backup as tar.gz
+      description: 'Server token scope: backups. Streams from local disk or S3.'
+      responses:
+        '200': { description: OK, content: { application/gzip: { schema: { type: string, format: binary } } } }
+        '409': { description: Backup is not complete }
+  /api/servers/{id}/backups/{bid}/restore:
+    parameters:
+      - { $ref: '#/components/parameters/id' }
+      - { name: bid, in: path, required: true, schema: { type: string } }
+      - { $ref: '#/components/parameters/token' }
+    post:
+      summary: Restore a backup into the data directory
+      description: |
+        Server token scope: backups. The server must be stopped and is marked busy (power actions return 409)
+        until the restore ends. The SHA-256 of the archive is checked while it is read. With `truncate` the
+        data directory is emptied first; otherwise files from the backup overwrite existing ones and other
+        files stay.
+      parameters: [{ $ref: '#/components/parameters/wait' }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { truncate: { type: boolean, default: false } } }
+      responses:
+        '202': { description: Started }
+        '200': { description: 'Restored (wait=true)', content: { application/json: { schema: { type: object, properties: { restored: { type: integer, description: Entries written }, skipped: { type: integer } } } } } }
+        '409': { description: 'Server is running, busy, or the backup is not complete' }
+        '422': { description: 'Restore failed (wait=true), e.g. checksum mismatch' }
   /api/servers/{id}/sites:
     parameters: [{ $ref: '#/components/parameters/id' }]
     get:
@@ -509,3 +639,9 @@ paths:
         `{"event": "power", "data": "restart"}` (power scope).
       responses:
         '101': { description: Switching protocols }
+  /metrics:
+    get:
+      summary: Prometheus metrics
+      description: 'Node token only. `moat_server_*` series carry a `server` label; also `moat_node_*` and `moat_build_info`.'
+      responses:
+        '200': { description: OK, content: { text/plain: { schema: { type: string } } } }

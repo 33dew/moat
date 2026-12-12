@@ -31,6 +31,24 @@ pub struct Config {
     pub acme_directory: String,
     #[serde(default)]
     pub acme_ca: Option<String>,
+    #[serde(default)]
+    pub s3: Option<S3Config>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct S3Config {
+    pub endpoint: String,
+    pub bucket: String,
+    #[serde(default = "default_region")]
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    #[serde(default)]
+    pub prefix: String,
+}
+
+fn default_region() -> String {
+    "us-east-1".into()
 }
 
 fn default_port_range() -> String {

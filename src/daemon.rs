@@ -102,6 +102,9 @@ pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts
             return Ok(());
         }
         if let (Some(opts), false) = (&api, api_started) {
+            crate::backups::Store { layout: &layout, cfg: &opts.cfg }.recover();
+            let metrics = crate::metrics::Metrics::new(layout.clone(), d.clone());
+            metrics.clone().spawn(bus.clone());
             if let Err(e) = crate::net::firewall(&opts.cfg) {
                 log("-", &format!("WARNING: firewall not applied: {e:#}"));
             }
@@ -112,7 +115,7 @@ pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts
             } else {
                 None
             };
-            let app = Arc::new(App { layout: layout.clone(), docker: d.clone(), cfg: opts.cfg.clone(), bus: bus.clone(), busy: Default::default(), proxy, net_lock: Default::default() });
+            let app = Arc::new(App { layout: layout.clone(), docker: d.clone(), cfg: opts.cfg.clone(), bus: bus.clone(), busy: Default::default(), proxy, net_lock: Default::default(), metrics: Some(metrics.clone()) });
             let listener = tokio::net::TcpListener::bind(&opts.cfg.listen).await.with_context(|| format!("listen on {}", opts.cfg.listen))?;
             log("-", &format!("api listening on {}", opts.cfg.listen));
             tokio::spawn(async move {

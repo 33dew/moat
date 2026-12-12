@@ -19,6 +19,20 @@ pub struct Limits {
     pub net_in_bps: Option<u64>,
     #[serde(default)]
     pub net_out_bps: Option<u64>,
+    #[serde(default = "default_backups")]
+    pub backups: u32,
+    #[serde(default)]
+    pub backup_space: Option<u64>,
+}
+
+fn default_backups() -> u32 {
+    3
+}
+
+impl Limits {
+    pub fn backup_space(&self) -> u64 {
+        self.backup_space.unwrap_or(self.disk)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

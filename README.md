@@ -4,7 +4,7 @@
 
 Moat is a node daemon for people who build their own hosting panel: game servers, Discord bots and websites. Install it on a VPS or dedicated server, and every server you create gets hard limits that a misbehaving or malicious tenant cannot get around.
 
-> Status: stage 4 — isolation core, supervisor daemon, HTTP/WebSocket API with a TypeScript SDK, file manager, SFTP, networking and a TLS reverse proxy. Backups and metrics come next.
+> Status: stage 5 — isolation core, supervisor daemon, HTTP/WebSocket API with a TypeScript SDK, file manager, SFTP, networking, a TLS reverse proxy, backups (local or S3) and metrics. Hardening and the first release come next.
 
 ## The problem
 
@@ -26,6 +26,7 @@ The same goes for container logs, `/tmp`, the writable image layer, fork bombs a
 | Network bandwidth | `tc` on the server's interface: a token bucket for downloads, a policer for uploads |
 | Network reach | Own bridge (`moat0`) with inter-container traffic disabled; iptables drop new connections to the host, cloud metadata (169.254.0.0/16) and outbound SMTP |
 | Privileges | All capabilities dropped, `no-new-privileges`, init process |
+| Backups | Count and total size per server (`limits.backups`, `limits.backup_space`); archives are made and restored by the same jailed helper |
 | File manager and SFTP | Every operation runs in a helper chrooted into the server's data, as the server's uid/gid, with no capabilities: symlinks and `..` cannot reach the host and uploads count against the quota |
 
 ## Proof
@@ -84,6 +85,7 @@ moat rm mc1
 | `status` / `list` / `path` | Inspect servers, usage and their data directory |
 | `daemon` | Supervisor and API: restores servers after a reboot, restarts crashed ones, serves the panel API |
 | `token` | Prints the node token or mints a server token |
+| `backup` / `backups` / `restore` | Archive a server's data (`--name`, `--ignore`), list its backups, restore one into a stopped server (`--truncate` empties the data first) |
 
 ### Install scripts
 
@@ -182,6 +184,46 @@ With `"tls": "auto"` (the default) Moat gets a Let's Encrypt certificate over HT
 
 Use `--acme-email` for expiry notices; `--acme-directory` and `--acme-ca` point Moat at another ACME CA.
 
+### Backups
+
+```sh
+curl -X POST "$NODE/api/servers/mc1/backups?wait=true" -H "Authorization: Bearer $TOKEN" \
+    -d '{"name": "before update", "ignore": ["logs/", "*.tmp"], "rotate": true}'
+```
+
+A backup is a tar.gz of the data directory, written by a helper chrooted into it, so it works while the server runs and never follows symlinks out. Paths in `ignore` and in `/.moatignore` inside the data are skipped, using gitignore syntax (`*`, `?`, `**`, `!negation`, trailing `/` for directories, leading `/` to anchor).
+
+Each server may keep `limits.backups` backups (default 3, `0` turns backups off) taking at most `limits.backup_space` bytes together (default: its disk limit). At the count limit a new backup fails with 409, or with `"rotate": true` replaces the oldest unlocked one. Locked backups are never rotated and need `?force=true` to delete. Moat also stops writing a backup when the node has less than 1 GiB free.
+
+Restoring needs the server stopped, checks the archive's SHA-256 while it reads it and marks the server busy until it ends. By default files from the backup overwrite existing ones; `{"truncate": true}` empties the data directory first. Backups can be downloaded (`GET .../backups/{bid}/download`, also with a `?token=` server token with the `backups` scope) and are deleted with their server unless you pass `?keep_backups=true`.
+
+Backups are stored in `/var/lib/moat/backups/<server>/`. To send them to S3 or any S3-compatible storage (Backblaze B2, Cloudflare R2, Wasabi, MinIO, SeaweedFS) add `s3` to `/var/lib/moat/config.json`:
+
+```json
+"s3": {
+  "endpoint": "https://s3.eu-central-1.amazonaws.com",
+  "bucket": "moat-backups",
+  "region": "eu-central-1",
+  "access_key": "...",
+  "secret_key": "...",
+  "prefix": "node1"
+}
+```
+
+Archives stream straight into a multipart upload (16 MB parts) without touching the node's disk, under `<prefix>/<server>/<backup>.tar.gz`. The bucket is addressed path-style.
+
+### Metrics
+
+- `GET /api/servers/{id}/stats/history?range=1h|24h` returns CPU, memory, disk, pids, network and disk IO rates: a point every 10 s for the last hour and a 5-minute average for the last day. History is kept in memory.
+- `GET /metrics` (node token) serves Prometheus metrics: `moat_server_*` gauges and counters with a `server` label (CPU, memory, disk, inodes, network, IO, crashes, OOM kills, backups) and `moat_node_*` for the host.
+
+```yaml
+scrape_configs:
+  - job_name: moat
+    authorization: { credentials: <node token> }
+    static_configs: [{ targets: ["node1.example:8080"] }]
+```
+
 ### TypeScript SDK
 
 [`sdk/ts`](sdk/ts) has no dependencies and works in Node 22+ and browsers.
@@ -207,6 +249,11 @@ con.send("help");
 
 await moat.upload("bot1", "/config.json", JSON.stringify({ prefix: "!" }));
 const files = await moat.listFiles("bot1", "/");
+
+const backup = await moat.createBackup("bot1", { ignore: ["node_modules/"], rotate: true, wait: true });
+await moat.stop("bot1");
+await moat.restoreBackup("bot1", backup.id, { wait: true });
+const { points } = await moat.history("bot1", "24h");
 
 const event = await verifyWebhook(rawBody, req.headers["x-moat-signature"], process.env.MOAT_TOKEN!);
 ```
@@ -234,10 +281,17 @@ export MOAT_TOKEN=$(./scripts/vm-daemon.sh token | tail -1)
 docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e ACME=1 -e MOAT_URL=http://127.0.0.1:18080 node:22-alpine node /tests/net.mjs
 docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 alpine:3.20 sh /tests/sftp.sh
 (cd sdk/ts && npm i && npm run build) && ./scripts/vm-node.sh /tests/sdk.mjs
+./scripts/vm-node.sh /tests/backups.mjs
+./scripts/vm-daemon.sh stop
+
+./scripts/vm-s3.sh start
+./scripts/vm-daemon.sh start
+S3=1 ./scripts/vm-node.sh /tests/backups.mjs
+./scripts/vm-s3.sh stop
 ./scripts/vm-daemon.sh stop
 ```
 
-On macOS these run inside the Docker Desktop Linux VM. `vm-tools.sh` adds `tc` to the VM and `vm-acme.sh` runs Pebble, Let's Encrypt's test CA, so certificates are issued over a real HTTP-01 challenge.
+On macOS these run inside the Docker Desktop Linux VM. `vm-tools.sh` adds `tc` to the VM and `vm-acme.sh` runs Pebble, Let's Encrypt's test CA, so certificates are issued over a real HTTP-01 challenge. `vm-s3.sh` runs SeaweedFS as a local S3 endpoint and points the dev config at it.
 
 ## License
 
