@@ -4,8 +4,12 @@ mod config;
 mod daemon;
 mod docker;
 mod events;
+mod files;
+mod fsops;
 mod host;
+mod jail;
 mod server;
+mod sftp;
 mod size;
 mod spec;
 mod stats;
@@ -82,6 +86,12 @@ enum Cmd {
         no_api: bool,
         #[arg(long)]
         webhook_url: Option<String>,
+        #[arg(long)]
+        sftp_listen: Option<String>,
+        #[arg(long)]
+        no_sftp: bool,
+        #[arg(long)]
+        sftp_auth_url: Option<String>,
     },
     Token {
         #[arg(long)]
@@ -179,10 +189,14 @@ struct SetArgs {
     iops_write: Option<u64>,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("__fs") {
+        std::process::exit(fsops::main(args[2..].to_vec()));
+    }
     let cli = Cli::parse();
-    if let Err(e) = run(cli).await {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    if let Err(e) = rt.block_on(run(cli)) {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
@@ -344,7 +358,7 @@ async fn run(cli: Cli) -> Result<()> {
             docker::send(&d, &docker::container_name(&id), &line.join(" ")).await?;
         }
         Cmd::Console { id } => console(&layout, &id).await?,
-        Cmd::Daemon { once, max_crashes, crash_window, listen, no_api, webhook_url } => {
+        Cmd::Daemon { once, max_crashes, crash_window, listen, no_api, webhook_url, sftp_listen, no_sftp, sftp_auth_url } => {
             layout.ensure()?;
             let api = if once || no_api {
                 None
@@ -359,7 +373,13 @@ async fn run(cli: Cli) -> Result<()> {
                 if webhook_url.is_some() {
                     cfg.webhook_url = webhook_url;
                 }
-                Some(daemon::ApiOpts { cfg })
+                if let Some(l) = sftp_listen {
+                    cfg.sftp_listen = l;
+                }
+                if sftp_auth_url.is_some() {
+                    cfg.sftp_auth_url = sftp_auth_url;
+                }
+                Some(daemon::ApiOpts { cfg, sftp: !no_sftp })
             };
             daemon::run(layout, once, daemon::Policy { max_crashes, window: crash_window }, api).await?;
         }

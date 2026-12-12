@@ -75,6 +75,7 @@ async fn on_die(layout: &Layout, d: &Docker, bus: &Bus, id: &str, code: i64, p: 
 
 pub struct ApiOpts {
     pub cfg: Config,
+    pub sftp: bool,
 }
 
 pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts>) -> Result<()> {
@@ -105,6 +106,9 @@ pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts
                     eprintln!("api server stopped: {e}");
                 }
             });
+            if opts.sftp {
+                crate::sftp::start(layout.clone(), opts.cfg.clone()).await?;
+            }
             if let Some(url) = &opts.cfg.webhook_url {
                 events::spawn_webhooks(&bus, url.clone(), opts.cfg.token.clone());
                 log("-", &format!("sending webhooks to {url}"));
@@ -157,6 +161,6 @@ async fn shutdown() {
     }
 }
 
-fn log(id: &str, msg: &str) {
+pub fn log(id: &str, msg: &str) {
     println!("[{}] {id}: {msg}", now());
 }

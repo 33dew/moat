@@ -31,7 +31,7 @@ pub struct App {
 
 type St = State<Arc<App>>;
 
-pub struct ApiError(StatusCode, String);
+pub struct ApiError(pub StatusCode, pub String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -45,23 +45,23 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-fn err(code: StatusCode, msg: impl Into<String>) -> ApiError {
+pub(crate) fn err(code: StatusCode, msg: impl Into<String>) -> ApiError {
     ApiError(code, msg.into())
 }
 
-type R<T> = Result<T, ApiError>;
+pub(crate) type R<T> = Result<T, ApiError>;
 
-enum Access {
+pub(crate) enum Access {
     Node,
     User(Claims),
 }
 
 #[derive(Deserialize, Default)]
-struct TokenQuery {
-    token: Option<String>,
+pub(crate) struct TokenQuery {
+    pub token: Option<String>,
 }
 
-fn authorize(app: &App, headers: &HeaderMap, q: &TokenQuery, server: Option<&str>, scope: Option<&str>) -> R<Access> {
+pub(crate) fn authorize(app: &App, headers: &HeaderMap, q: &TokenQuery, server: Option<&str>, scope: Option<&str>) -> R<Access> {
     let bearer = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
     let Some(tok) = bearer.or(q.token.as_deref()) else { return Err(err(StatusCode::UNAUTHORIZED, "missing token")) };
     if auth::constant_eq(tok, &app.cfg.token) {
@@ -78,7 +78,7 @@ fn node_only(app: &App, headers: &HeaderMap) -> R<()> {
     authorize(app, headers, &TokenQuery::default(), None, None).map(|_| ())
 }
 
-fn load(app: &App, id: &str) -> R<Server> {
+pub(crate) fn load(app: &App, id: &str) -> R<Server> {
     if !spec::valid_id(id) || !app.layout.state_file(id).exists() {
         return Err(err(StatusCode::NOT_FOUND, format!("server {id} not found")));
     }
@@ -764,5 +764,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/servers/{id}/stats", get(stats))
         .route("/api/servers/{id}/tokens", post(issue_token))
         .route("/api/servers/{id}/ws", get(ws))
+        .merge(crate::files::routes())
         .with_state(app)
 }

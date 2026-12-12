@@ -11,6 +11,14 @@ pub struct Config {
     pub listen: String,
     #[serde(default)]
     pub webhook_url: Option<String>,
+    #[serde(default = "default_sftp_listen")]
+    pub sftp_listen: String,
+    #[serde(default)]
+    pub sftp_auth_url: Option<String>,
+}
+
+fn default_sftp_listen() -> String {
+    "0.0.0.0:2022".into()
 }
 
 fn default_listen() -> String {
@@ -28,7 +36,7 @@ pub fn load_or_create(root: &Path) -> Result<(Config, bool)> {
     if let Ok(raw) = std::fs::read(&p) {
         return Ok((serde_json::from_slice(&raw).with_context(|| format!("parse {}", p.display()))?, false));
     }
-    let cfg = Config { token: random_hex(32)?, listen: default_listen(), webhook_url: None };
+    let cfg = Config { token: random_hex(32)?, listen: default_listen(), webhook_url: None, sftp_listen: default_sftp_listen(), sftp_auth_url: None };
     save(root, &cfg)?;
     Ok((cfg, true))
 }

@@ -82,6 +82,21 @@ await moat.delete(ID).catch(() => {});
 }
 
 {
+  const up = await moat.upload(ID, '/cfg/app.json', JSON.stringify({ a: 1 }));
+  const list = await moat.listFiles(ID, '/cfg');
+  const text = await moat.readFile(ID, '/cfg/app.json');
+  const z = await moat.compress(ID, ['/cfg'], '/cfg.zip');
+  await moat.deleteFiles(ID, ['/cfg']);
+  const x = await moat.decompress(ID, '/cfg.zip');
+  const back = await moat.readFile(ID, '/cfg/app.json');
+  let denied = null;
+  const ro = await moat.issueToken(ID, { scopes: ['files.read'], ttl: 60 });
+  try { await new Moat({ url: moat.url, token: ro.token }).upload(ID, '/x.txt', 'x'); } catch (e) { denied = e.status; }
+  const viaLink = await (await fetch(moat.downloadUrl(ID, '/cfg/app.json', ro.token))).text();
+  check(up.size === 7 && list[0]?.name === 'app.json' && text === '{"a":1}' && z.files === 2 && x.extracted === 1 && back === text && denied === 403 && viaLink === text, 'files', `upload, list, read, zip, delete, unzip round-trip; read-only token upload -> ${denied}; download link works`, `${JSON.stringify({ up, list, text, z, x, back, denied, viaLink })}`);
+}
+
+{
   const u = await moat.update(ID, { limits: { cpu: 0.5 } });
   const st = await moat.stop(ID);
   check(u.limits.cpu === 0.5 && st.status === 'offline', 'update-and-stop', `cpu ${u.limits.cpu}, status after stop ${st.status}`);

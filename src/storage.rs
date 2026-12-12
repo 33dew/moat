@@ -206,6 +206,7 @@ impl Layout {
                 if disk < u.used + (16 << 20) {
                     bail!("server uses {}; the new size is too small", crate::size::human(u.used));
                 }
+                crate::jail::kill_inside(Path::new(&s.data_dir));
                 if sys::is_mountpoint(&mnt) {
                     sys::umount(&mnt)?;
                 }
@@ -222,6 +223,7 @@ impl Layout {
 
     pub fn destroy(&self, s: &Server) -> Result<()> {
         let id = &s.spec.id;
+        crate::jail::kill_inside(Path::new(&s.data_dir));
         match s.backend {
             Backend::Project => {
                 let dir = self.volume(id);

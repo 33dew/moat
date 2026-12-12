@@ -1,5 +1,5 @@
 export type Size = number | string;
-export type Scope = "console" | "command" | "power" | "stats";
+export type Scope = "console" | "command" | "power" | "stats" | "files" | "files.read";
 export type PowerAction = "start" | "stop" | "restart" | "kill";
 export type Status = "installing" | "install_failed" | "starting" | "running" | "offline" | "crashed";
 export type EventType =
@@ -134,6 +134,17 @@ export interface System {
   running: number;
 }
 
+export interface FileEntry {
+  name: string;
+  type: "file" | "dir" | "symlink" | "other";
+  size: number;
+  mode: string;
+  uid: number;
+  gid: number;
+  modified: number;
+  target?: string | null;
+}
+
 export interface IssuedToken {
   token: string;
   expires_at: number;
@@ -169,6 +180,28 @@ export class Moat {
     this.url = opts.url.replace(/\/+$/, "");
     this.token = opts.token;
     this.fetcher = opts.fetch ?? globalThis.fetch.bind(globalThis);
+  }
+
+  private async raw(method: string, path: string, body?: BodyInit, json = false): Promise<Response> {
+    const init: RequestInit & { duplex?: "half" } = {
+      method,
+      headers: {
+        authorization: `Bearer ${this.token}`,
+        ...(json ? { "content-type": "application/json" } : {}),
+      },
+      body,
+    };
+    if (body instanceof ReadableStream) init.duplex = "half";
+    const res = await this.fetcher(this.url + path, init);
+    if (!res.ok) {
+      const text = await res.text();
+      let message = res.statusText;
+      try {
+        message = JSON.parse(text).error ?? message;
+      } catch {}
+      throw new MoatError(res.status, message);
+    }
+    return res;
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -258,6 +291,58 @@ export class Moat {
 
   issueToken(id: string, opts: { scopes?: Scope[]; ttl?: number } = {}): Promise<IssuedToken> {
     return this.request("POST", `/api/servers/${Moat.id(id)}/tokens`, opts);
+  }
+
+  private files(id: string, rest = ""): string {
+    return `/api/servers/${Moat.id(id)}/files${rest}`;
+  }
+
+  async listFiles(id: string, path = "/"): Promise<FileEntry[]> {
+    return (await this.request<{ entries: FileEntry[] }>("GET", this.files(id, `?path=${encodeURIComponent(path)}`))).entries;
+  }
+
+  statFile(id: string, path: string): Promise<FileEntry> {
+    return this.request("GET", this.files(id, `/stat?path=${encodeURIComponent(path)}`));
+  }
+
+  download(id: string, path: string): Promise<Response> {
+    return this.raw("GET", this.files(id, `/content?path=${encodeURIComponent(path)}`));
+  }
+
+  async readFile(id: string, path: string): Promise<string> {
+    return (await this.download(id, path)).text();
+  }
+
+  downloadUrl(id: string, path: string, token: string): string {
+    return `${this.url}${this.files(id, `/content?path=${encodeURIComponent(path)}&token=${encodeURIComponent(token)}`)}`;
+  }
+
+  async upload(id: string, path: string, body: BodyInit): Promise<{ size: number }> {
+    return (await this.raw("PUT", this.files(id, `/content?path=${encodeURIComponent(path)}`), body)).json();
+  }
+
+  async mkdir(id: string, path: string): Promise<void> {
+    await this.request("POST", this.files(id, "/mkdir"), { path });
+  }
+
+  async rename(id: string, from: string, to: string): Promise<void> {
+    await this.request("POST", this.files(id, "/rename"), { from, to });
+  }
+
+  deleteFiles(id: string, paths: string[]): Promise<{ deleted: number }> {
+    return this.request("POST", this.files(id, "/delete"), { paths });
+  }
+
+  async chmod(id: string, path: string, mode: string): Promise<void> {
+    await this.request("POST", this.files(id, "/chmod"), { path, mode });
+  }
+
+  compress(id: string, paths: string[], dest: string): Promise<{ path: string; size: number; files: number }> {
+    return this.request("POST", this.files(id, "/compress"), { paths, dest });
+  }
+
+  decompress(id: string, path: string, dest?: string): Promise<{ path: string; extracted: number; skipped: number }> {
+    return this.request("POST", this.files(id, "/decompress"), { path, dest });
   }
 
   consoleUrl(id: string, token: string = this.token): string {

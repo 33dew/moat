@@ -4,7 +4,7 @@
 
 Moat is a node daemon for people who build their own hosting panel: game servers, Discord bots and websites. Install it on a VPS or dedicated server, and every server you create gets hard limits that a misbehaving or malicious tenant cannot get around.
 
-> Status: stage 2 — isolation core, supervisor daemon and the HTTP/WebSocket API with a TypeScript SDK. File manager, SFTP, networking and backups come next.
+> Status: stage 3 — isolation core, supervisor daemon, HTTP/WebSocket API with a TypeScript SDK, file manager and SFTP. Networking and backups come next.
 
 ## The problem
 
@@ -24,6 +24,7 @@ The same goes for container logs, `/tmp`, the writable image layer, fork bombs a
 | CPU | CFS quota |
 | Disk IO | cgroup v2 `io.max` (bytes/s and IOPS), which also throttles buffered writes |
 | Privileges | All capabilities dropped, `no-new-privileges`, init process |
+| File manager and SFTP | Every operation runs in a helper chrooted into the server's data, as the server's uid/gid, with no capabilities: symlinks and `..` cannot reach the host and uploads count against the quota |
 
 ## Proof
 
@@ -120,10 +121,12 @@ The panel authenticates with the node token: `Authorization: Bearer <token>`. It
 | `GET /api/servers/{id}/logs`, `/install-log`, `/stats` | Console history, install output, live usage |
 | `POST /api/servers/{id}/tokens` | Mint a short-lived token for a player |
 | `GET /api/servers/{id}/ws` | WebSocket: console, status, stats, events |
+| `GET /api/servers/{id}/files`, `/files/stat`, `GET`/`PUT /files/content` | List, stat, download, upload (streamed) |
+| `POST /api/servers/{id}/files/{mkdir,rename,delete,chmod,compress,decompress}` | Manage files; archives are `.zip`, `.tar`, `.tar.gz` |
 
 ### Player tokens
 
-Your users' browsers can talk to the node directly, so console traffic never goes through your panel. The panel mints a token limited to one server and a set of scopes (`console`, `command`, `power`, `stats`) and hands it to the browser:
+Your users' browsers can talk to the node directly, so console traffic never goes through your panel. The panel mints a token limited to one server and a set of scopes (`console`, `command`, `power`, `stats`, `files`, `files.read`) and hands it to the browser:
 
 ```ts
 const { token } = await moat.issueToken("mc1", { scopes: ["console", "command", "stats"], ttl: 900 });
@@ -141,6 +144,18 @@ Tokens are HS256 JWTs signed with the node token, so a panel can also sign them 
 ### Webhooks
 
 Start the daemon with `--webhook-url https://panel.example/moat` and it POSTs every event (`server.created`, `server.status`, `server.crashed`, `server.oom`, `install.finished`, `install.failed`, ...) as JSON with `X-Moat-Event` and `X-Moat-Signature: sha256=<HMAC-SHA256 of the body, keyed with the node token>`. Failed deliveries are retried 3 times.
+
+### Files and SFTP
+
+The file API and the SFTP server (port 2022, `--sftp-listen` to change, `--no-sftp` to turn off) see the same data the server sees at its mount path.
+
+```sh
+sftp -P 2022 mc1@node1.example
+```
+
+The user name is the server id, optionally prefixed (`alice.mc1`). The password is a server token with the `files` scope (read and write) or `files.read` (read-only), or the node token. For permanent credentials or SSH keys, start the daemon with `--sftp-auth-url https://panel.example/moat/sftp`: Moat POSTs `{"username", "password" | "public_key", "ip"}` signed like a webhook, and your panel answers `200 {"server": "mc1", "scopes": ["files"]}` to let the user in.
+
+The host key is generated on first start in `/var/lib/moat/ssh_host_ed25519_key`; the daemon logs its fingerprint.
 
 ### TypeScript SDK
 
@@ -165,6 +180,9 @@ const con = moat.console("bot1", {
 });
 con.send("help");
 
+await moat.upload("bot1", "/config.json", JSON.stringify({ prefix: "!" }));
+const files = await moat.listFiles("bot1", "/");
+
 const event = await verifyWebhook(rawBody, req.headers["x-moat-signature"], process.env.MOAT_TOKEN!);
 ```
 
@@ -180,9 +198,11 @@ The API speaks plain HTTP. Put it behind a reverse proxy with TLS (Caddy, nginx)
 ./scripts/vm.sh sh /var/lib/moat-dev/tests/abuse.sh
 ./scripts/vm.sh sh /var/lib/moat-dev/tests/lifecycle.sh
 
-./scripts/vm-daemon.sh start --webhook-url http://127.0.0.1:9099/
+./scripts/vm-daemon.sh start --webhook-url http://127.0.0.1:9099/ --sftp-listen 127.0.0.1:2022
 export MOAT_TOKEN=$(./scripts/vm-daemon.sh token | tail -1)
 ./scripts/vm-node.sh /tests/api.mjs
+./scripts/vm-node.sh /tests/files.mjs
+docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 alpine:3.20 sh /tests/sftp.sh
 (cd sdk/ts && npm i && npm run build) && ./scripts/vm-node.sh /tests/sdk.mjs
 ./scripts/vm-daemon.sh stop
 ```

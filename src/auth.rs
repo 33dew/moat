@@ -7,7 +7,7 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const SCOPES: [&str; 4] = ["console", "command", "power", "stats"];
+pub const SCOPES: [&str; 6] = ["console", "command", "power", "stats", "files", "files.read"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Claims {
@@ -19,7 +19,7 @@ pub struct Claims {
 
 impl Claims {
     pub fn allows(&self, scope: &str) -> bool {
-        self.scopes.iter().any(|s| s == scope)
+        self.scopes.iter().any(|s| s == scope || (scope == "files.read" && s == "files"))
     }
 }
 

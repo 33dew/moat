@@ -12,10 +12,17 @@ info:
     `{"sub": "<server id>", "scopes": [...], "iat": <unix>, "exp": <unix>}`.
     Server tokens can be passed as a bearer header or as `?token=`.
 
+    File operations run in a helper process that is chrooted into the server's
+    data directory and runs as the server's uid/gid with no capabilities, so
+    symlinks and `..` cannot reach the host and writes count against the
+    server's disk quota. The same files are served over SFTP on port 2022:
+    user `<server id>` (or `<anything>.<server id>`), password = a server
+    token with the `files` or `files.read` scope, or the node token.
+
     Sizes in requests accept a number of bytes or a string with a unit
     (`"512M"`, `"10G"`). Responses always use bytes.
-license:
-  name: MIT
+  license:
+    name: MIT
 servers:
   - url: http://localhost:8080
 security:
@@ -37,6 +44,11 @@ components:
       in: query
       description: Run synchronously and return the result instead of 202.
       schema: { type: boolean, default: false }
+    path:
+      name: path
+      in: query
+      description: Path inside the server's data directory. `..` never leaves it.
+      schema: { type: string, default: / }
     token:
       name: token
       in: query
@@ -154,6 +166,17 @@ components:
         net_tx: { type: integer }
         io_read: { type: integer }
         io_write: { type: integer }
+    FileEntry:
+      type: object
+      properties:
+        name: { type: string }
+        type: { type: string, enum: [file, dir, symlink, other] }
+        size: { type: integer }
+        mode: { type: string, example: '644' }
+        uid: { type: integer }
+        gid: { type: integer }
+        modified: { type: integer }
+        target: { type: [string, 'null'], description: Only for symlinks }
     Event:
       type: object
       description: |
@@ -228,7 +251,7 @@ paths:
             schema: { $ref: '#/components/schemas/UpdateServer' }
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Server' } } } }
-        '422': { description: Change refused, e.g. shrinking a running server }
+        '422': { description: 'Change refused, e.g. shrinking a running server' }
     delete:
       summary: Delete a server and its data
       responses:
@@ -302,10 +325,117 @@ paths:
             schema:
               type: object
               properties:
-                scopes: { type: array, items: { type: string, enum: [console, command, power, stats] }, description: Defaults to all }
+                scopes: { type: array, items: { type: string, enum: [console, command, power, stats, files, files.read] }, description: Defaults to all }
                 ttl: { type: integer, default: 900, minimum: 10, maximum: 86400 }
       responses:
         '200': { description: OK, content: { application/json: { schema: { type: object, properties: { token: { type: string }, expires_at: { type: integer }, scopes: { type: array, items: { type: string } } } } } } }
+  /api/servers/{id}/files:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/path' }, { $ref: '#/components/parameters/token' }]
+    get:
+      summary: List a directory
+      description: 'Server token scope: files.read (or files)'
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { path: { type: string }, entries: { type: array, items: { $ref: '#/components/schemas/FileEntry' } } } } } } }
+        '404': { description: Not found }
+  /api/servers/{id}/files/stat:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/path' }, { $ref: '#/components/parameters/token' }]
+    get:
+      summary: Stat a file or directory (does not follow symlinks)
+      description: 'Server token scope: files.read'
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/FileEntry' } } } }
+  /api/servers/{id}/files/content:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/path' }, { $ref: '#/components/parameters/token' }]
+    get:
+      summary: Download a file
+      description: 'Server token scope: files.read. Works as a plain link with `?token=`.'
+      responses:
+        '200': { description: File contents, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        '404': { description: Not found }
+    put:
+      summary: Upload a file
+      description: 'Server token scope: files. The raw body is streamed to a temporary file that replaces the target when complete; parent directories are created.'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200': { description: Written, content: { application/json: { schema: { type: object, properties: { size: { type: integer } } } } } }
+        '507': { description: Disk quota exceeded; nothing is left behind }
+  /api/servers/{id}/files/mkdir:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    post:
+      summary: Create a directory (with parents)
+      description: 'Server token scope: files'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [path], properties: { path: { type: string } } }
+      responses:
+        '204': { description: Done }
+  /api/servers/{id}/files/rename:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    post:
+      summary: Move or rename
+      description: 'Server token scope: files'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [from, to], properties: { from: { type: string }, to: { type: string } } }
+      responses:
+        '204': { description: Done }
+        '409': { description: Target exists }
+  /api/servers/{id}/files/delete:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    post:
+      summary: Delete files and directories recursively
+      description: 'Server token scope: files'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [paths], properties: { paths: { type: array, items: { type: string } } } }
+      responses:
+        '200': { description: Done, content: { application/json: { schema: { type: object, properties: { deleted: { type: integer } } } } } }
+  /api/servers/{id}/files/chmod:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    post:
+      summary: Change permissions
+      description: 'Server token scope: files'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [path, mode], properties: { path: { type: string }, mode: { type: string, example: '755' } } }
+      responses:
+        '204': { description: Done }
+  /api/servers/{id}/files/compress:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    post:
+      summary: Create a .zip, .tar or .tar.gz archive
+      description: 'Server token scope: files'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [paths, dest], properties: { paths: { type: array, items: { type: string } }, dest: { type: string, example: /backup.zip } } }
+      responses:
+        '200': { description: Created, content: { application/json: { schema: { type: object, properties: { path: { type: string }, size: { type: integer }, files: { type: integer } } } } } }
+  /api/servers/{id}/files/decompress:
+    parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
+    post:
+      summary: Extract an archive
+      description: 'Server token scope: files'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [path], properties: { path: { type: string }, dest: { type: string, description: Defaults to the archive's directory } } }
+      responses:
+        '200': { description: 'Extracted. Entries that would leave the destination, devices and zip symlinks are skipped', content: { application/json: { schema: { type: object, properties: { path: { type: string }, extracted: { type: integer }, skipped: { type: integer } } } } } }
   /api/servers/{id}/ws:
     parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
     get:
