@@ -130,6 +130,14 @@ pub async fn kill(layout: &Layout, d: &Docker, s: &mut Server) -> Result<()> {
     Ok(())
 }
 
+pub async fn shape(d: &Docker, s: &Server) -> Result<()> {
+    if let Some(pid) = docker::state(d, &docker::container_name(&s.spec.id)).await?.map(|st| st.pid).filter(|p| *p > 0) {
+        let (s, pid) = (s.clone(), pid);
+        tokio::task::spawn_blocking(move || crate::net::shape(&s, pid)).await??;
+    }
+    Ok(())
+}
+
 pub async fn set_limits(layout: &Layout, d: &Docker, s: &mut Server, l: Limits) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     let running = is_running(d, &s.spec.id).await?;
@@ -148,6 +156,10 @@ pub async fn set_limits(layout: &Layout, d: &Docker, s: &mut Server, l: Limits) 
     }
     if running && restart {
         notes.push("nofile/tmp/log apply on next restart".into());
+    }
+    if running && (old.net_in_bps != s.spec.limits.net_in_bps || old.net_out_bps != s.spec.limits.net_out_bps) {
+        shape(d, s).await?;
+        notes.push("network bandwidth applied live".into());
     }
     Ok(notes)
 }

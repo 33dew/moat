@@ -4,7 +4,7 @@
 
 Moat is a node daemon for people who build their own hosting panel: game servers, Discord bots and websites. Install it on a VPS or dedicated server, and every server you create gets hard limits that a misbehaving or malicious tenant cannot get around.
 
-> Status: stage 3 — isolation core, supervisor daemon, HTTP/WebSocket API with a TypeScript SDK, file manager and SFTP. Networking and backups come next.
+> Status: stage 4 — isolation core, supervisor daemon, HTTP/WebSocket API with a TypeScript SDK, file manager, SFTP, networking and a TLS reverse proxy. Backups and metrics come next.
 
 ## The problem
 
@@ -23,6 +23,8 @@ The same goes for container logs, `/tmp`, the writable image layer, fork bombs a
 | Processes | `pids` limit, `nofile` ulimit |
 | CPU | CFS quota |
 | Disk IO | cgroup v2 `io.max` (bytes/s and IOPS), which also throttles buffered writes |
+| Network bandwidth | `tc` on the server's interface: a token bucket for downloads, a policer for uploads |
+| Network reach | Own bridge (`moat0`) with inter-container traffic disabled; iptables drop new connections to the host, cloud metadata (169.254.0.0/16) and outbound SMTP |
 | Privileges | All capabilities dropped, `no-new-privileges`, init process |
 | File manager and SFTP | Every operation runs in a helper chrooted into the server's data, as the server's uid/gid, with no capabilities: symlinks and `..` cannot reach the host and uploads count against the quota |
 
@@ -49,6 +51,7 @@ PASS  io: 100 MB took 10 s (about 10 MB/s)
 - Docker Engine
 - `e2fsprogs` (for the loop-image backend), or an XFS/ext4 filesystem mounted with `prjquota`
 - Root
+- `iptables`, and `tc` from iproute2 for bandwidth limits
 
 Run `moat check` to see what your host supports.
 
@@ -157,6 +160,28 @@ The user name is the server id, optionally prefixed (`alice.mc1`). The password 
 
 The host key is generated on first start in `/var/lib/moat/ssh_host_ed25519_key`; the daemon logs its fingerprint.
 
+### Ports
+
+Ask for ports when you create or update a server. Leave `host` out and Moat picks a free one from the node range (`--port-range`, default `25565-28000`); `container` defaults to the host port, and the first one is passed to the server as `SERVER_PORT`.
+
+```json
+"ports": [{ "protocol": "both" }, { "host": 24454, "protocol": "udp" }]
+```
+
+Moat refuses a port another server has, one in use on the host, or one Moat listens on itself. Port changes apply on the next start.
+
+### Websites and TLS
+
+The daemon is also a reverse proxy on ports 80 and 443 (`--proxy-http`, `--proxy-https`, `--no-proxy`). Give a server sites and point the domains' DNS at the node:
+
+```json
+"sites": [{ "domain": "shop.example.com", "port": 3000 }]
+```
+
+With `"tls": "auto"` (the default) Moat gets a Let's Encrypt certificate over HTTP-01, renews it 30 days before expiry and redirects HTTP to HTTPS. `"manual"` waits for your own certificate (`PUT /api/servers/{id}/sites/{domain}/certificate`), `"off"` serves plain HTTP. The proxy speaks HTTP/1.1 and HTTP/2, passes WebSockets through, adds `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`, and answers 502 while the server is offline. Websites need no published port: the proxy reaches the container over the internal network.
+
+Use `--acme-email` for expiry notices; `--acme-directory` and `--acme-ca` point Moat at another ACME CA.
+
 ### TypeScript SDK
 
 [`sdk/ts`](sdk/ts) has no dependencies and works in Node 22+ and browsers.
@@ -198,16 +223,21 @@ The API speaks plain HTTP. Put it behind a reverse proxy with TLS (Caddy, nginx)
 ./scripts/vm.sh sh /var/lib/moat-dev/tests/abuse.sh
 ./scripts/vm.sh sh /var/lib/moat-dev/tests/lifecycle.sh
 
-./scripts/vm-daemon.sh start --webhook-url http://127.0.0.1:9099/ --sftp-listen 127.0.0.1:2022
+./scripts/vm-tools.sh
+./scripts/vm-acme.sh start
+./scripts/vm-daemon.sh start --webhook-url http://127.0.0.1:9099/ --sftp-listen 127.0.0.1:2022 \
+    --proxy-http 127.0.0.1:18081 --proxy-https 127.0.0.1:18443 \
+    --acme-directory https://127.0.0.1:14000/dir --acme-ca /var/lib/moat-dev/pebble.minica.pem
 export MOAT_TOKEN=$(./scripts/vm-daemon.sh token | tail -1)
 ./scripts/vm-node.sh /tests/api.mjs
 ./scripts/vm-node.sh /tests/files.mjs
+docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e ACME=1 -e MOAT_URL=http://127.0.0.1:18080 node:22-alpine node /tests/net.mjs
 docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 alpine:3.20 sh /tests/sftp.sh
 (cd sdk/ts && npm i && npm run build) && ./scripts/vm-node.sh /tests/sdk.mjs
 ./scripts/vm-daemon.sh stop
 ```
 
-On macOS these run inside the Docker Desktop Linux VM.
+On macOS these run inside the Docker Desktop Linux VM. `vm-tools.sh` adds `tc` to the VM and `vm-acme.sh` runs Pebble, Let's Encrypt's test CA, so certificates are issued over a real HTTP-01 challenge.
 
 ## License
 

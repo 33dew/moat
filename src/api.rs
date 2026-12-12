@@ -17,7 +17,7 @@ use bollard::Docker;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +27,8 @@ pub struct App {
     pub cfg: Config,
     pub bus: Bus,
     pub busy: Mutex<HashSet<String>>,
+    pub proxy: Option<Arc<crate::proxy::Proxy>>,
+    pub net_lock: tokio::sync::Mutex<()>,
 }
 
 type St = State<Arc<App>>;
@@ -126,6 +128,7 @@ async fn status_of(app: &App, s: &Server) -> (String, Option<docker::State>) {
 async fn view(app: &App, s: &Server) -> Value {
     let (status, st) = status_of(app, s).await;
     let usage = app.layout.usage(s).ok();
+    let running_ip = if status == "running" { docker::ip_of(&app.docker, &s.spec.id).await } else { None };
     json!({
         "id": s.spec.id,
         "status": status,
@@ -146,6 +149,12 @@ async fn view(app: &App, s: &Server) -> Value {
         "started_at": st.as_ref().filter(|x| x.status == "running").and_then(|x| x.started_at.clone()),
         "exit_code": st.as_ref().filter(|x| x.status == "exited").map(|x| x.exit_code),
         "oom_killed": st.as_ref().map(|x| x.oom_killed).unwrap_or(false),
+        "ip": match running_ip { Some(ip) => json!(ip), None => Value::Null },
+        "ports": s.spec.ports,
+        "sites": match &app.proxy {
+            Some(p) => json!(p.sites(&s.spec.id)),
+            None => json!(s.spec.sites),
+        },
         "usage": usage.map(|u| json!({"disk": u.used, "disk_limit": u.limit, "inodes": u.inodes_used, "inodes_limit": u.inodes_limit})),
     })
 }
@@ -184,6 +193,8 @@ struct LimitsIn {
     io_write_bps: Option<SizeIn>,
     io_read_iops: Option<u64>,
     io_write_iops: Option<u64>,
+    net_in_bps: Option<SizeIn>,
+    net_out_bps: Option<SizeIn>,
 }
 
 fn nonzero(v: Option<u64>, cur: Option<u64>) -> Option<u64> {
@@ -228,6 +239,8 @@ impl LimitsIn {
         l.io_write_bps = nonzero(sz(&self.io_write_bps)?, l.io_write_bps);
         l.io_read_iops = nonzero(self.io_read_iops, l.io_read_iops);
         l.io_write_iops = nonzero(self.io_write_iops, l.io_write_iops);
+        l.net_in_bps = nonzero(sz(&self.net_in_bps)?, l.net_in_bps);
+        l.net_out_bps = nonzero(sz(&self.net_out_bps)?, l.net_out_bps);
         crate::validate(&l)?;
         Ok(l)
     }
@@ -235,7 +248,7 @@ impl LimitsIn {
 
 pub fn default_limits() -> Limits {
     let disk = 1 << 30;
-    Limits { cpu: 1.0, memory: 512 << 20, disk, inodes: crate::default_inodes(disk), pids: 256, nofile: 8192, tmp: 64 << 20, log: 10 << 20, io_read_bps: None, io_write_bps: None, io_read_iops: None, io_write_iops: None }
+    Limits { cpu: 1.0, memory: 512 << 20, disk, inodes: crate::default_inodes(disk), pids: 256, nofile: 8192, tmp: 64 << 20, log: 10 << 20, io_read_bps: None, io_write_bps: None, io_read_iops: None, io_write_iops: None, net_in_bps: None, net_out_bps: None }
 }
 
 #[derive(Deserialize)]
@@ -270,6 +283,50 @@ struct CreateIn {
     stop: Option<StopIn>,
     #[serde(default)]
     start: bool,
+    #[serde(default)]
+    ports: Vec<crate::net::PortIn>,
+    #[serde(default)]
+    sites: Vec<SiteIn>,
+}
+
+#[derive(Deserialize)]
+struct SiteIn {
+    domain: String,
+    port: u16,
+    tls: Option<spec::Tls>,
+}
+
+fn sites_in(app: &App, id: &str, want: Vec<SiteIn>) -> R<Vec<spec::Site>> {
+    let mut taken: HashMap<String, String> = HashMap::new();
+    for s in app.layout.load_all()? {
+        if s.spec.id != id {
+            for site in s.spec.sites {
+                taken.insert(site.domain, s.spec.id.clone());
+            }
+        }
+    }
+    let mut out: Vec<spec::Site> = Vec::new();
+    for w in want {
+        let domain = w.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !spec::valid_domain(&domain) {
+            return Err(err(StatusCode::BAD_REQUEST, format!("invalid domain {}", w.domain)));
+        }
+        if w.port == 0 {
+            return Err(err(StatusCode::BAD_REQUEST, "site port must be 1-65535"));
+        }
+        if let Some(other) = taken.get(&domain) {
+            return Err(err(StatusCode::CONFLICT, format!("{domain} is already used by {other}")));
+        }
+        if out.iter().any(|o| o.domain == domain) {
+            return Err(err(StatusCode::BAD_REQUEST, format!("{domain} is listed twice")));
+        }
+        out.push(spec::Site { domain, port: w.port, tls: w.tls.unwrap_or(spec::Tls::Auto) });
+    }
+    Ok(out)
+}
+
+fn ports_in(app: &App, id: &str, want: &[crate::net::PortIn]) -> R<Vec<spec::Port>> {
+    crate::net::allocate(&app.layout, &app.cfg, id, want).map_err(|e| err(StatusCode::CONFLICT, e))
 }
 
 #[derive(Deserialize, Default)]
@@ -280,6 +337,8 @@ struct PatchIn {
     limits: Option<LimitsIn>,
     install: Option<InstallIn>,
     stop: Option<StopIn>,
+    ports: Option<Vec<crate::net::PortIn>>,
+    sites: Option<Vec<SiteIn>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -347,7 +406,10 @@ async fn create(State(app): St, headers: HeaderMap, Json(b): Json<CreateIn>) -> 
         limits,
         install: b.install.map(|i| Install { image: i.image, script: i.script, entrypoint: i.entrypoint.unwrap_or_else(|| "sh".into()), timeout: i.timeout.unwrap_or(900) }),
         stop: Stop { signal: stop.signal.unwrap_or_else(|| "SIGTERM".into()), command: stop.command, timeout: stop.timeout.unwrap_or(30) },
+        ports: Vec::new(),
+        sites: Vec::new(),
     };
+    let mut spec = spec;
     spec.uid_gid().map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     app.layout.ensure()?;
     let backend = match b.backend.as_deref() {
@@ -360,8 +422,12 @@ async fn create(State(app): St, headers: HeaderMap, Json(b): Json<CreateIn>) -> 
     if app.layout.state_file(&spec.id).exists() {
         return Err(err(StatusCode::CONFLICT, format!("server {} already exists", spec.id)));
     }
+    let net = app.net_lock.lock().await;
+    spec.ports = ports_in(&app, &spec.id, &b.ports)?;
+    spec.sites = sites_in(&app, &spec.id, b.sites)?;
     let guard = mark_busy(&app, &spec.id)?;
     let s = server::create(&app.layout, &app.docker, &spec, backend).await?;
+    drop(net);
     drop(_g);
     app.bus.publish("server.created", &spec.id, Value::Null);
     let body = view(&app, &s).await;
@@ -428,7 +494,20 @@ async fn patch(State(app): St, Path(id): Path<String>, headers: HeaderMap, Json(
         docker::pull(&app.docker, &s.spec.image).await?;
         notes.push("image/cmd/env apply on next start".into());
     }
+    let net = app.net_lock.lock().await;
+    if let Some(p) = &b.ports {
+        let ports = ports_in(&app, &id, p)?;
+        if ports != s.spec.ports {
+            s.spec.ports = ports;
+            notes.push("ports apply on next start".into());
+        }
+    }
+    if let Some(v) = b.sites {
+        s.spec.sites = sites_in(&app, &id, v)?;
+        notes.push("sites updated".into());
+    }
     app.layout.save(&s)?;
+    drop(net);
     app.bus.publish("server.updated", &id, json!({ "notes": notes }));
     let mut v = view(&app, &s).await;
     v["notes"] = json!(notes);
@@ -751,6 +830,28 @@ async fn session(app: Arc<App>, id: String, sock: WebSocket, (can_cmd, can_power
     let _ = writer.await;
 }
 
+#[derive(Deserialize)]
+struct CertIn {
+    certificate: String,
+    key: String,
+}
+
+async fn sites(State(app): St, Path(id): Path<String>, headers: HeaderMap) -> R<Json<Value>> {
+    node_only(&app, &headers)?;
+    let s = load(&app, &id)?;
+    Ok(Json(json!({ "sites": match &app.proxy { Some(p) => json!(p.sites(&id)), None => json!(s.spec.sites) } })))
+}
+
+async fn put_cert(State(app): St, Path((id, domain)): Path<(String, String)>, headers: HeaderMap, Json(b): Json<CertIn>) -> R<Json<Value>> {
+    node_only(&app, &headers)?;
+    load(&app, &id)?;
+    let p = app.proxy.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, "the proxy is disabled on this node"))?;
+    let domain = domain.to_ascii_lowercase();
+    p.install_cert(&id, &domain, &b.certificate, &b.key).map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    app.bus.publish("site.certificate_installed", &id, json!({ "domain": domain }));
+    Ok(Json(json!({ "sites": p.sites(&id) })))
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/system", get(system))
@@ -764,6 +865,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/servers/{id}/stats", get(stats))
         .route("/api/servers/{id}/tokens", post(issue_token))
         .route("/api/servers/{id}/ws", get(ws))
+        .route("/api/servers/{id}/sites", get(sites))
+        .route("/api/servers/{id}/sites/{domain}/certificate", axum::routing::put(put_cert))
         .merge(crate::files::routes())
         .with_state(app)
 }

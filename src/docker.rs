@@ -86,6 +86,7 @@ fn isolation(s: &Server) -> HostConfig {
         security_opt: Some(vec!["no-new-privileges:true".into()]),
         init: Some(true),
         privileged: Some(false),
+        network_mode: Some(crate::net::NETWORK.into()),
         ..Default::default()
     }
 }
@@ -123,6 +124,7 @@ pub async fn run_install(d: &Docker, s: &Server, script_dir: &Path, timeout: u64
     let mut env: Vec<String> = s.spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     env.push("HOME=/tmp".into());
     env.push(format!("SERVER_MEMORY={}", s.spec.limits.memory >> 20));
+    crate::net::ensure_network(d).await?;
     let mut h = isolation(s);
     h.binds = Some(vec![format!("{}:/mnt/server:rw,rprivate", s.data_dir), format!("{}:/mnt/install:ro,rprivate", script_dir.display())]);
     h.init = Some(true);
@@ -189,7 +191,16 @@ pub fn server_events(d: &Docker) -> impl futures_util::Stream<Item = Result<Cont
 pub async fn create(d: &Docker, s: &Server) -> Result<String> {
     pull(d, &s.spec.image).await?;
     let image_volumes: Vec<String> = d.inspect_image(&s.spec.image, None::<bollard::query_parameters::InspectImageOptions>).await?.config.and_then(|c| c.volumes).unwrap_or_default();
-    let env: Vec<String> = s.spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    crate::net::ensure_network(d).await?;
+    let mut env: Vec<String> = s.spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    if let Some(p) = s.spec.ports.first()
+        && !s.spec.env.contains_key("SERVER_PORT")
+    {
+        env.push(format!("SERVER_PORT={}", p.container));
+    }
+    let (exposed, port_bindings) = crate::net::bindings(s);
+    let mut host = host_config(s, &image_volumes)?;
+    host.port_bindings = Some(port_bindings);
     let body = ContainerCreateBody {
         image: Some(s.spec.image.clone()),
         cmd: (!s.spec.cmd.is_empty()).then(|| s.spec.cmd.clone()),
@@ -201,7 +212,8 @@ pub async fn create(d: &Docker, s: &Server) -> Result<String> {
         open_stdin: Some(true),
         attach_stdin: Some(true),
         stdin_once: Some(false),
-        host_config: Some(host_config(s, &image_volumes)?),
+        exposed_ports: Some(exposed),
+        host_config: Some(host),
         ..Default::default()
     };
     let r = d.create_container(Some(CreateContainerOptionsBuilder::new().name(&container_name(&s.spec.id)).build()), body).await.context("create container")?;
@@ -247,6 +259,14 @@ pub async fn state(d: &Docker, id: &str) -> Result<Option<State>> {
         Err(e) if missing(&e) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+pub async fn ip_of(d: &Docker, id: &str) -> Option<String> {
+    let c = d.inspect_container(&container_name(id), None::<bollard::query_parameters::InspectContainerOptions>).await.ok()?;
+    if !c.state.as_ref().and_then(|s| s.running).unwrap_or(false) {
+        return None;
+    }
+    c.network_settings?.networks?.get(crate::net::NETWORK)?.ip_address.clone().filter(|ip| !ip.is_empty())
 }
 
 pub fn cgroup_of(pid: i64) -> Option<String> {

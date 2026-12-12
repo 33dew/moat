@@ -78,6 +78,38 @@ components:
         io_write_bps: { $ref: '#/components/schemas/Size' }
         io_read_iops: { type: integer }
         io_write_iops: { type: integer }
+        net_in_bps: { $ref: '#/components/schemas/Size', description: 'Download bandwidth of the server (bytes/s), applied live. 0 removes the limit' }
+        net_out_bps: { $ref: '#/components/schemas/Size', description: 'Upload bandwidth of the server (bytes/s), applied live. 0 removes the limit' }
+    PortInput:
+      type: object
+      description: 'Omit host to get a free port from the node range (default 25565-28000). container defaults to host.'
+      properties:
+        host: { type: integer }
+        container: { type: integer }
+        protocol: { type: string, enum: [tcp, udp, both], default: both }
+        ip: { type: string, description: 'Host address to bind, default 0.0.0.0' }
+    Port:
+      type: object
+      properties:
+        host: { type: integer }
+        container: { type: integer }
+        protocol: { type: string, enum: [tcp, udp, both] }
+        ip: { type: string }
+    SiteInput:
+      type: object
+      required: [domain, port]
+      properties:
+        domain: { type: string, example: shop.example.com }
+        port: { type: integer, description: Port the server listens on inside its container }
+        tls: { type: string, enum: [auto, manual, off], default: auto, description: "auto: Let's Encrypt over HTTP-01; manual: upload with PUT .../certificate; off: plain HTTP" }
+    Site:
+      type: object
+      properties:
+        domain: { type: string }
+        port: { type: integer }
+        tls: { type: string, enum: [auto, manual, off] }
+        certificate: { type: [object, 'null'], properties: { issuer: { type: string }, expires_at: { type: integer } } }
+        error: { type: [string, 'null'], description: Last certificate error }
     Install:
       type: object
       required: [image, script]
@@ -106,6 +138,8 @@ components:
         limits: { $ref: '#/components/schemas/Limits' }
         install: { $ref: '#/components/schemas/Install' }
         stop: { $ref: '#/components/schemas/Stop' }
+        ports: { type: array, items: { $ref: '#/components/schemas/PortInput' }, description: 'Replaces all ports; apply on next start' }
+        sites: { type: array, items: { $ref: '#/components/schemas/SiteInput' }, description: 'Replaces all sites; apply immediately' }
         start: { type: boolean, default: false, description: Start once installed }
     UpdateServer:
       type: object
@@ -116,6 +150,8 @@ components:
         limits: { $ref: '#/components/schemas/Limits' }
         install: { $ref: '#/components/schemas/Install' }
         stop: { $ref: '#/components/schemas/Stop' }
+        ports: { type: array, items: { $ref: '#/components/schemas/PortInput' }, description: 'Replaces all ports; apply on next start' }
+        sites: { type: array, items: { $ref: '#/components/schemas/SiteInput' }, description: 'Replaces all sites; apply immediately' }
     Status:
       type: string
       enum: [installing, install_failed, starting, running, offline, crashed]
@@ -141,6 +177,9 @@ components:
         started_at: { type: [string, 'null'] }
         exit_code: { type: [integer, 'null'] }
         oom_killed: { type: boolean }
+        ip: { type: [string, 'null'], description: Address on the internal moat network while running }
+        ports: { type: array, items: { $ref: '#/components/schemas/Port' } }
+        sites: { type: array, items: { $ref: '#/components/schemas/Site' } }
         usage:
           type: [object, 'null']
           properties:
@@ -184,7 +223,7 @@ components:
       properties:
         type:
           type: string
-          enum: [server.created, server.updated, server.deleted, server.status, server.crashed, server.oom, server.error, install.started, install.finished, install.failed]
+          enum: [server.created, server.updated, server.deleted, server.status, server.crashed, server.oom, server.error, install.started, install.finished, install.failed, site.certificate_issued, site.certificate_failed, site.certificate_installed]
         server: { type: string }
         at: { type: integer }
         data: { type: object }
@@ -436,6 +475,26 @@ paths:
             schema: { type: object, required: [path], properties: { path: { type: string }, dest: { type: string, description: Defaults to the archive's directory } } }
       responses:
         '200': { description: 'Extracted. Entries that would leave the destination, devices and zip symlinks are skipped', content: { application/json: { schema: { type: object, properties: { path: { type: string }, extracted: { type: integer }, skipped: { type: integer } } } } } }
+  /api/servers/{id}/sites:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      summary: Sites of a server with certificate status
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { sites: { type: array, items: { $ref: '#/components/schemas/Site' } } } } } } }
+  /api/servers/{id}/sites/{domain}/certificate:
+    parameters:
+      - { $ref: '#/components/parameters/id' }
+      - { name: domain, in: path, required: true, schema: { type: string } }
+    put:
+      summary: Upload a certificate for a site
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [certificate, key], properties: { certificate: { type: string, description: PEM chain }, key: { type: string, description: PEM private key } } }
+      responses:
+        '200': { description: Installed, content: { application/json: { schema: { type: object, properties: { sites: { type: array, items: { $ref: '#/components/schemas/Site' } } } } } } }
+        '400': { description: 'Invalid PEM, key mismatch, or the certificate does not cover the domain' }
   /api/servers/{id}/ws:
     parameters: [{ $ref: '#/components/parameters/id' }, { $ref: '#/components/parameters/token' }]
     get:

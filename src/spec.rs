@@ -15,6 +15,10 @@ pub struct Limits {
     pub io_write_bps: Option<u64>,
     pub io_read_iops: Option<u64>,
     pub io_write_iops: Option<u64>,
+    #[serde(default)]
+    pub net_in_bps: Option<u64>,
+    #[serde(default)]
+    pub net_out_bps: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +42,38 @@ impl Default for Stop {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Both,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Port {
+    pub host: u16,
+    pub container: u16,
+    pub protocol: Protocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tls {
+    Auto,
+    Manual,
+    Off,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Site {
+    pub domain: String,
+    pub port: u16,
+    pub tls: Tls,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Spec {
     pub id: String,
@@ -51,6 +87,10 @@ pub struct Spec {
     pub install: Option<Install>,
     #[serde(default)]
     pub stop: Stop,
+    #[serde(default)]
+    pub ports: Vec<Port>,
+    #[serde(default)]
+    pub sites: Vec<Site>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,9 +144,16 @@ impl Server {
             "cpu": l.cpu, "memory": l.memory, "pids": l.pids, "nofile": l.nofile, "tmp": l.tmp, "log": l.log,
             "io": [l.io_read_bps, l.io_write_bps, l.io_read_iops, l.io_write_iops],
             "data": self.data_dir, "dev": self.io_device,
+            "ports": s.ports, "net": crate::net::NETWORK,
         });
         format!("{:016x}", fnv1a(key.to_string().as_bytes()))
     }
+}
+
+pub fn valid_domain(d: &str) -> bool {
+    d.len() <= 253
+        && d.contains('.')
+        && d.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
 }
 
 pub fn fnv1a(b: &[u8]) -> u64 {

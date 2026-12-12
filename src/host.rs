@@ -78,5 +78,11 @@ pub async fn run(layout: &Layout) -> Result<Vec<Check>> {
         Some(d) => out.push(c(Level::Ok, "io limits", format!("throttling on {d}"))),
         None => out.push(c(Level::Warn, "io limits", "cannot resolve a block device for the data root; project-quota servers will run without io limits")),
     }
+    out.push(if which("iptables") {
+        c(Level::Ok, "firewall", "iptables found; servers are cut off from each other, the host and cloud metadata")
+    } else {
+        c(Level::Fail, "firewall", "iptables missing; containers could reach services on the host")
+    });
+    out.push(if which("tc") { c(Level::Ok, "bandwidth", "tc found; net_in_bps/net_out_bps are enforced") } else { c(Level::Warn, "bandwidth", "tc missing (install iproute2); bandwidth limits cannot be applied") });
     Ok(out)
 }

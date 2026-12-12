@@ -12,7 +12,10 @@ export type EventType =
   | "server.error"
   | "install.started"
   | "install.finished"
-  | "install.failed";
+  | "install.failed"
+  | "site.certificate_issued"
+  | "site.certificate_failed"
+  | "site.certificate_installed";
 
 export interface LimitsInput {
   cpu?: number;
@@ -27,6 +30,40 @@ export interface LimitsInput {
   io_write_bps?: Size;
   io_read_iops?: number;
   io_write_iops?: number;
+  net_in_bps?: Size;
+  net_out_bps?: Size;
+}
+
+export type Protocol = "tcp" | "udp" | "both";
+
+export interface PortInput {
+  host?: number;
+  container?: number;
+  protocol?: Protocol;
+  ip?: string;
+}
+
+export interface Port {
+  host: number;
+  container: number;
+  protocol: Protocol;
+  ip?: string;
+}
+
+export type TlsMode = "auto" | "manual" | "off";
+
+export interface SiteInput {
+  domain: string;
+  port: number;
+  tls?: TlsMode;
+}
+
+export interface Site {
+  domain: string;
+  port: number;
+  tls: TlsMode;
+  certificate?: { issuer: string; expires_at: number } | null;
+  error?: string | null;
 }
 
 export interface Limits {
@@ -42,6 +79,8 @@ export interface Limits {
   io_write_bps: number | null;
   io_read_iops: number | null;
   io_write_iops: number | null;
+  net_in_bps: number | null;
+  net_out_bps: number | null;
 }
 
 export interface InstallInput {
@@ -69,6 +108,8 @@ export interface CreateServer {
   install?: InstallInput;
   stop?: StopInput;
   start?: boolean;
+  ports?: PortInput[];
+  sites?: SiteInput[];
 }
 
 export interface UpdateServer {
@@ -78,6 +119,8 @@ export interface UpdateServer {
   limits?: LimitsInput;
   install?: InstallInput;
   stop?: StopInput;
+  ports?: PortInput[];
+  sites?: SiteInput[];
 }
 
 export interface Server {
@@ -100,6 +143,9 @@ export interface Server {
   started_at: string | null;
   exit_code: number | null;
   oom_killed: boolean;
+  ip: string | null;
+  ports: Port[];
+  sites: Site[];
   usage: { disk: number; disk_limit: number; inodes: number; inodes_limit: number } | null;
   notes?: string[];
 }
@@ -343,6 +389,14 @@ export class Moat {
 
   decompress(id: string, path: string, dest?: string): Promise<{ path: string; extracted: number; skipped: number }> {
     return this.request("POST", this.files(id, "/decompress"), { path, dest });
+  }
+
+  async sites(id: string): Promise<Site[]> {
+    return (await this.request<{ sites: Site[] }>("GET", `/api/servers/${Moat.id(id)}/sites`)).sites;
+  }
+
+  async setCertificate(id: string, domain: string, certificate: string, key: string): Promise<Site[]> {
+    return (await this.request<{ sites: Site[] }>("PUT", `/api/servers/${Moat.id(id)}/sites/${encodeURIComponent(domain)}/certificate`, { certificate, key })).sites;
   }
 
   consoleUrl(id: string, token: string = this.token): string {

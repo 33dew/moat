@@ -24,6 +24,9 @@ pub async fn reconcile(layout: &Layout, d: &Docker) -> Result<()> {
         let mut s = layout.load(&id)?;
         let r = async {
             layout.ensure_mounted(&s)?;
+            if server::is_running(d, &id).await? {
+                server::shape(d, &s).await?;
+            }
             if s.desired == Desired::Running && !s.crashed && !server::is_running(d, &id).await? {
                 server::start(layout, d, &mut s).await?;
                 log(&id, "started (desired state: running)");
@@ -76,6 +79,7 @@ async fn on_die(layout: &Layout, d: &Docker, bus: &Bus, id: &str, code: i64, p: 
 pub struct ApiOpts {
     pub cfg: Config,
     pub sftp: bool,
+    pub proxy: bool,
 }
 
 pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts>) -> Result<()> {
@@ -98,7 +102,17 @@ pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts
             return Ok(());
         }
         if let (Some(opts), false) = (&api, api_started) {
-            let app = Arc::new(App { layout: layout.clone(), docker: d.clone(), cfg: opts.cfg.clone(), bus: bus.clone(), busy: Default::default() });
+            if let Err(e) = crate::net::firewall(&opts.cfg) {
+                log("-", &format!("WARNING: firewall not applied: {e:#}"));
+            }
+            let proxy = if opts.proxy {
+                let p = crate::proxy::Proxy::new(layout.clone(), d.clone(), opts.cfg.clone(), bus.clone());
+                crate::proxy::start(p.clone()).await?;
+                Some(p)
+            } else {
+                None
+            };
+            let app = Arc::new(App { layout: layout.clone(), docker: d.clone(), cfg: opts.cfg.clone(), bus: bus.clone(), busy: Default::default(), proxy, net_lock: Default::default() });
             let listener = tokio::net::TcpListener::bind(&opts.cfg.listen).await.with_context(|| format!("listen on {}", opts.cfg.listen))?;
             log("-", &format!("api listening on {}", opts.cfg.listen));
             tokio::spawn(async move {
@@ -122,7 +136,17 @@ pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts
                 ev = evs.next() => match ev {
                     Some(Ok(e)) if !e.server.is_empty() => {
                         match e.action.as_str() {
-                            "start" => bus.publish("server.status", &e.server, json!({ "status": "running" })),
+                            "start" => {
+                                bus.publish("server.status", &e.server, json!({ "status": "running" }));
+                                let (layout, d, id) = (layout.clone(), d.clone(), e.server.clone());
+                                tokio::spawn(async move {
+                                    if let Ok(s) = layout.load(&id)
+                                        && let Err(err) = server::shape(&d, &s).await
+                                    {
+                                        log(&id, &format!("bandwidth limit failed: {err:#}"));
+                                    }
+                                });
+                            }
                             "oom" => bus.publish("server.oom", &e.server, serde_json::Value::Null),
                             "die" => {
                                 bus.publish("server.status", &e.server, json!({ "status": "offline", "exit_code": e.exit_code }));

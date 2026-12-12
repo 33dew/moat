@@ -8,6 +8,8 @@ mod files;
 mod fsops;
 mod host;
 mod jail;
+mod net;
+mod proxy;
 mod server;
 mod sftp;
 mod size;
@@ -73,26 +75,7 @@ enum Cmd {
         line: Vec<String>,
     },
     Console { id: String },
-    Daemon {
-        #[arg(long)]
-        once: bool,
-        #[arg(long, default_value_t = 5)]
-        max_crashes: usize,
-        #[arg(long, default_value_t = 600)]
-        crash_window: u64,
-        #[arg(long)]
-        listen: Option<String>,
-        #[arg(long)]
-        no_api: bool,
-        #[arg(long)]
-        webhook_url: Option<String>,
-        #[arg(long)]
-        sftp_listen: Option<String>,
-        #[arg(long)]
-        no_sftp: bool,
-        #[arg(long)]
-        sftp_auth_url: Option<String>,
-    },
+    Daemon(Box<DaemonArgs>),
     Token {
         #[arg(long)]
         server: Option<String>,
@@ -103,6 +86,42 @@ enum Cmd {
         #[arg(long)]
         rotate: bool,
     },
+}
+
+#[derive(Parser)]
+struct DaemonArgs {
+    #[arg(long)]
+    pub once: bool,
+    #[arg(long, default_value_t = 5)]
+    pub max_crashes: usize,
+    #[arg(long, default_value_t = 600)]
+    pub crash_window: u64,
+    #[arg(long)]
+    pub listen: Option<String>,
+    #[arg(long)]
+    pub no_api: bool,
+    #[arg(long)]
+    pub webhook_url: Option<String>,
+    #[arg(long)]
+    pub sftp_listen: Option<String>,
+    #[arg(long)]
+    pub no_sftp: bool,
+    #[arg(long)]
+    pub sftp_auth_url: Option<String>,
+    #[arg(long)]
+    pub no_proxy: bool,
+    #[arg(long)]
+    pub proxy_http: Option<String>,
+    #[arg(long)]
+    pub proxy_https: Option<String>,
+    #[arg(long)]
+    pub acme_email: Option<String>,
+    #[arg(long)]
+    pub acme_directory: Option<String>,
+    #[arg(long)]
+    pub acme_ca: Option<String>,
+    #[arg(long)]
+    pub port_range: Option<String>,
 }
 
 #[derive(Parser)]
@@ -134,6 +153,12 @@ struct CreateArgs {
     iops_read: Option<u64>,
     #[arg(long)]
     iops_write: Option<u64>,
+    #[arg(long)]
+    net_in: Option<String>,
+    #[arg(long)]
+    net_out: Option<String>,
+    #[arg(short = 'p', long = "port")]
+    ports: Vec<String>,
     #[arg(long, default_value = "1000:1000")]
     user: String,
     #[arg(long, default_value = "/home/container")]
@@ -187,6 +212,10 @@ struct SetArgs {
     iops_read: Option<u64>,
     #[arg(long)]
     iops_write: Option<u64>,
+    #[arg(long)]
+    net_in: Option<String>,
+    #[arg(long)]
+    net_out: Option<String>,
 }
 
 fn main() {
@@ -306,6 +335,12 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(v) = a.iops_write {
                 l.io_write_iops = (v > 0).then_some(v);
             }
+            if let Some(v) = opt_size(&a.net_in)? {
+                l.net_in_bps = (v > 0).then_some(v);
+            }
+            if let Some(v) = opt_size(&a.net_out)? {
+                l.net_out_bps = (v > 0).then_some(v);
+            }
             validate(&l)?;
             let notes = server::set_limits(&layout, &docker::connect()?, &mut s, l).await?;
             println!("updated {}{}", a.id, if notes.is_empty() { String::new() } else { format!(": {}", notes.join(", ")) });
@@ -358,7 +393,8 @@ async fn run(cli: Cli) -> Result<()> {
             docker::send(&d, &docker::container_name(&id), &line.join(" ")).await?;
         }
         Cmd::Console { id } => console(&layout, &id).await?,
-        Cmd::Daemon { once, max_crashes, crash_window, listen, no_api, webhook_url, sftp_listen, no_sftp, sftp_auth_url } => {
+        Cmd::Daemon(a) => {
+            let DaemonArgs { once, max_crashes, crash_window, listen, no_api, webhook_url, sftp_listen, no_sftp, sftp_auth_url, no_proxy, proxy_http, proxy_https, acme_email, acme_directory, acme_ca, port_range } = *a;
             layout.ensure()?;
             let api = if once || no_api {
                 None
@@ -379,7 +415,19 @@ async fn run(cli: Cli) -> Result<()> {
                 if sftp_auth_url.is_some() {
                     cfg.sftp_auth_url = sftp_auth_url;
                 }
-                Some(daemon::ApiOpts { cfg, sftp: !no_sftp })
+                for (dst, v) in [(&mut cfg.proxy_http, proxy_http), (&mut cfg.proxy_https, proxy_https), (&mut cfg.acme_directory, acme_directory), (&mut cfg.port_range, port_range)] {
+                    if let Some(v) = v {
+                        *dst = v;
+                    }
+                }
+                if acme_email.is_some() {
+                    cfg.acme_email = acme_email;
+                }
+                if acme_ca.is_some() {
+                    cfg.acme_ca = acme_ca;
+                }
+                net::range(&cfg)?;
+                Some(daemon::ApiOpts { cfg, sftp: !no_sftp, proxy: !no_proxy })
             };
             daemon::run(layout, once, daemon::Policy { max_crashes, window: crash_window }, api).await?;
         }
@@ -468,6 +516,21 @@ async fn console(layout: &Layout, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn parse_port(s: &str) -> Result<net::PortIn> {
+    let (rest, protocol) = match s.rsplit_once('/') {
+        Some((r, "tcp")) => (r, Some(spec::Protocol::Tcp)),
+        Some((r, "udp")) => (r, Some(spec::Protocol::Udp)),
+        Some((_, p)) => bail!("unknown protocol {p} in --port {s}"),
+        None => (s, None),
+    };
+    let num = |v: &str| -> Result<Option<u16>> { if v.is_empty() || v == "auto" { Ok(None) } else { Ok(Some(v.parse().with_context(|| format!("bad port in {s}"))?)) } };
+    let (host, container) = match rest.split_once(':') {
+        Some((h, c)) => (num(h)?, num(c)?),
+        None => (num(rest)?, None),
+    };
+    Ok(net::PortIn { host, container, protocol, ip: None })
+}
+
 fn validate(l: &Limits) -> Result<()> {
     if l.cpu <= 0.0 {
         bail!("cpu must be greater than 0");
@@ -515,9 +578,14 @@ async fn create(layout: &Layout, a: CreateArgs) -> Result<()> {
         io_write_bps: opt_size(&a.io_write)?,
         io_read_iops: a.iops_read,
         io_write_iops: a.iops_write,
+        net_in_bps: opt_size(&a.net_in)?.filter(|v| *v > 0),
+        net_out_bps: opt_size(&a.net_out)?.filter(|v| *v > 0),
     };
     validate(&limits)?;
-    let spec = Spec { id: a.id.clone(), image: a.image, cmd: a.cmd, env, user: a.user, mount_path: a.mount_path, limits, install, stop: Stop { signal: a.stop_signal, command: a.stop_command, timeout: a.stop_timeout } };
+    let want = a.ports.iter().map(|p| parse_port(p)).collect::<Result<Vec<_>>>()?;
+    let (cfg, _) = config::load_or_create(&layout.root)?;
+    let ports = net::allocate(layout, &cfg, &a.id, &want).map_err(|e| anyhow::anyhow!(e))?;
+    let spec = Spec { id: a.id.clone(), image: a.image, cmd: a.cmd, env, user: a.user, mount_path: a.mount_path, limits, install, stop: Stop { signal: a.stop_signal, command: a.stop_command, timeout: a.stop_timeout }, ports, sites: Vec::new() };
     spec.uid_gid()?;
     layout.ensure()?;
     let backend = match a.backend {

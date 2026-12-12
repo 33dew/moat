@@ -15,6 +15,42 @@ pub struct Config {
     pub sftp_listen: String,
     #[serde(default)]
     pub sftp_auth_url: Option<String>,
+    #[serde(default = "default_port_range")]
+    pub port_range: String,
+    #[serde(default)]
+    pub block_private: bool,
+    #[serde(default = "yes")]
+    pub block_smtp: bool,
+    #[serde(default = "default_proxy_http")]
+    pub proxy_http: String,
+    #[serde(default = "default_proxy_https")]
+    pub proxy_https: String,
+    #[serde(default)]
+    pub acme_email: Option<String>,
+    #[serde(default = "default_acme_directory")]
+    pub acme_directory: String,
+    #[serde(default)]
+    pub acme_ca: Option<String>,
+}
+
+fn default_port_range() -> String {
+    "25565-28000".into()
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_proxy_http() -> String {
+    "0.0.0.0:80".into()
+}
+
+fn default_proxy_https() -> String {
+    "0.0.0.0:443".into()
+}
+
+fn default_acme_directory() -> String {
+    "https://acme-v02.api.letsencrypt.org/directory".into()
 }
 
 fn default_sftp_listen() -> String {
@@ -36,7 +72,7 @@ pub fn load_or_create(root: &Path) -> Result<(Config, bool)> {
     if let Ok(raw) = std::fs::read(&p) {
         return Ok((serde_json::from_slice(&raw).with_context(|| format!("parse {}", p.display()))?, false));
     }
-    let cfg = Config { token: random_hex(32)?, listen: default_listen(), webhook_url: None, sftp_listen: default_sftp_listen(), sftp_auth_url: None };
+    let cfg: Config = serde_json::from_value(serde_json::json!({ "token": random_hex(32)? }))?;
     save(root, &cfg)?;
     Ok((cfg, true))
 }
