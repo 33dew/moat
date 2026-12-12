@@ -9,7 +9,7 @@ case "${1:-}" in
         shift
         docker run -d --name moat-dev-daemon --privileged --pid=host --cgroupns=host alpine:3.20 \
             nsenter -t 1 -m -u -i -n -p -- env PATH=$VMDIR/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin MOAT_ROOT=$VMDIR/root \
-            moat daemon --listen 127.0.0.1:18080 "$@" >/dev/null
+            sh -c 'umask 077; exec moat daemon --listen 127.0.0.1:18080 "$@"' moat "$@" >/dev/null
         sleep 2
         docker logs moat-dev-daemon
         ;;

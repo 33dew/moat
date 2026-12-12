@@ -7,6 +7,19 @@ use std::process::Stdio;
 use std::time::Duration;
 
 const CAP_VERSION_3: u32 = 0x2008_0522;
+pub const MAX_HELPERS: usize = 32;
+pub const HELPER_MEMORY: u64 = 1 << 30;
+
+#[derive(Debug)]
+pub struct TooMany(pub String);
+
+impl std::fmt::Display for TooMany {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} already has {MAX_HELPERS} file operations or SFTP sessions running; try again later", self.0)
+    }
+}
+
+impl std::error::Error for TooMany {}
 
 #[repr(C)]
 struct CapHeader {
@@ -50,11 +63,25 @@ pub fn confine(dir: &Path, uid: u32, gid: u32) -> Result<()> {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
         let lim = libc::rlimit { rlim_cur: 1024, rlim_max: 1024 };
         libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        let mem = libc::rlimit { rlim_cur: HELPER_MEMORY, rlim_max: HELPER_MEMORY };
+        check(libc::setrlimit(libc::RLIMIT_AS, &mem), "rlimit")?;
+        let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &core);
     }
     Ok(())
 }
 
-pub fn command(s: &Server, args: &[&str]) -> Result<tokio::process::Command> {
+pub type Slot = tokio::sync::OwnedSemaphorePermit;
+
+static SLOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>> = std::sync::LazyLock::new(Default::default);
+
+fn slot(id: &str) -> Result<Slot> {
+    let sem = SLOTS.lock().unwrap().entry(id.to_string()).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_HELPERS))).clone();
+    sem.try_acquire_owned().map_err(|_| TooMany(id.to_string()).into())
+}
+
+pub fn command(s: &Server, args: &[&str]) -> Result<(tokio::process::Command, Slot)> {
+    let slot = slot(&s.spec.id)?;
     let (uid, gid) = s.spec.uid_gid()?;
     let dir = std::fs::canonicalize(&s.data_dir).with_context(|| format!("data dir of {}", s.spec.id))?;
     let mut cmd = tokio::process::Command::new("/proc/self/exe");
@@ -68,24 +95,28 @@ pub fn command(s: &Server, args: &[&str]) -> Result<tokio::process::Command> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    Ok(cmd)
+    Ok((cmd, slot))
+}
+
+fn inside(dir: &Path) -> Vec<i32> {
+    let Ok(rd) = std::fs::read_dir("/proc") else { return Vec::new() };
+    rd.flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_str()?.parse::<i32>().ok()?;
+            std::fs::read_link(e.path().join("root")).is_ok_and(|r| r == dir).then_some(pid)
+        })
+        .collect()
 }
 
 pub fn kill_inside(dir: &Path) {
     let Ok(dir) = std::fs::canonicalize(dir) else { return };
     for _ in 0..40 {
-        let mut found = false;
-        if let Ok(rd) = std::fs::read_dir("/proc") {
-            for e in rd.flatten() {
-                let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
-                if std::fs::read_link(e.path().join("root")).is_ok_and(|r| r == dir) {
-                    found = true;
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-            }
-        }
-        if !found {
+        let pids = inside(&dir);
+        if pids.is_empty() {
             return;
+        }
+        for pid in pids {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         std::thread::sleep(Duration::from_millis(50));
     }

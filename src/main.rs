@@ -25,12 +25,17 @@ mod sys;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use spec::{Backend, Install, Limits, Spec, Stop};
+
+pub const VERSION: &str = match option_env!("MOAT_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use storage::Layout;
 
 #[derive(Parser)]
-#[command(name = "moat", version, about = "Docker containers with limits the kernel actually enforces")]
+#[command(name = "moat", version = VERSION, about = "Docker containers with limits the kernel actually enforces")]
 struct Cli {
     #[arg(long, env = "MOAT_ROOT", default_value = "/var/lib/moat", global = true)]
     root: PathBuf,
@@ -94,6 +99,12 @@ enum Cmd {
         truncate: bool,
     },
     Daemon(Box<DaemonArgs>),
+    Config {
+        key: Option<String>,
+        value: Option<String>,
+        #[arg(long)]
+        unset: bool,
+    },
     Token {
         #[arg(long)]
         server: Option<String>,
@@ -140,6 +151,8 @@ struct DaemonArgs {
     pub acme_ca: Option<String>,
     #[arg(long)]
     pub port_range: Option<String>,
+    #[arg(long)]
+    pub api_domain: Option<String>,
 }
 
 #[derive(Parser)]
@@ -446,7 +459,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Console { id } => console(&layout, &id).await?,
         Cmd::Daemon(a) => {
-            let DaemonArgs { once, max_crashes, crash_window, listen, no_api, webhook_url, sftp_listen, no_sftp, sftp_auth_url, no_proxy, proxy_http, proxy_https, acme_email, acme_directory, acme_ca, port_range } = *a;
+            let DaemonArgs { once, max_crashes, crash_window, listen, no_api, webhook_url, sftp_listen, no_sftp, sftp_auth_url, no_proxy, proxy_http, proxy_https, acme_email, acme_directory, acme_ca, port_range, api_domain } = *a;
             layout.ensure()?;
             let api = if once || no_api {
                 None
@@ -478,10 +491,45 @@ async fn run(cli: Cli) -> Result<()> {
                 if acme_ca.is_some() {
                     cfg.acme_ca = acme_ca;
                 }
-                net::range(&cfg)?;
+                if let Some(d) = api_domain {
+                    cfg.api_domain = Some(d.trim().trim_end_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty());
+                }
+                check_config(&cfg)?;
+                if cfg.api_domain.is_some() && no_proxy {
+                    bail!("api_domain needs the proxy; drop --no-proxy");
+                }
                 Some(daemon::ApiOpts { cfg, sftp: !no_sftp, proxy: !no_proxy })
             };
             daemon::run(layout, once, daemon::Policy { max_crashes, window: crash_window }, api).await?;
+        }
+        Cmd::Config { key, value, unset } => {
+            let change = match (&key, &value, unset) {
+                (Some(k), None, true) => Some((k.as_str(), None)),
+                (Some(k), Some(v), false) => Some((k.as_str(), Some(v.as_str()))),
+                (_, None, false) => None,
+                _ => bail!("usage: moat config [KEY [VALUE]] | moat config KEY --unset"),
+            };
+            let (old, _) = config::load_or_create(&layout.root)?;
+            let cfg = match change {
+                Some((k, v)) => {
+                    let new = config::set(&layout.root, k, v)?;
+                    if let Err(e) = check_config(&new) {
+                        config::save(&layout.root, &old)?;
+                        return Err(e);
+                    }
+                    new
+                }
+                None => old,
+            };
+            let mut shown = serde_json::to_value(&cfg)?;
+            shown["token"] = serde_json::json!("<hidden, see `moat token`>");
+            match key {
+                Some(k) => println!("{}", serde_json::to_string_pretty(&shown[&k])?),
+                None => println!("{}", serde_json::to_string_pretty(&shown)?),
+            }
+            if value.is_some() || unset {
+                eprintln!("saved; restart the daemon to apply (systemctl restart moat)");
+            }
         }
         Cmd::Token { server, scopes, ttl, rotate } => {
             let (mut cfg, _) = config::load_or_create(&layout.root)?;
@@ -504,6 +552,16 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn check_config(cfg: &config::Config) -> Result<()> {
+    if let Some(d) = &cfg.api_domain
+        && !spec::valid_domain(d)
+    {
+        bail!("invalid api_domain {d}");
+    }
+    net::range(cfg)?;
     Ok(())
 }
 

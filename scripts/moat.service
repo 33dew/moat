@@ -1,6 +1,8 @@
 [Unit]
 Description=Moat node daemon
+Documentation=https://github.com/33dew/moat
 After=docker.service network-online.target
+Wants=network-online.target
 Requires=docker.service
 
 [Service]
@@ -8,7 +10,13 @@ Type=simple
 ExecStart=/usr/local/bin/moat daemon
 Restart=always
 RestartSec=2
-KillMode=process
+KillMode=mixed
+TimeoutStopSec=30
+LimitNOFILE=1048576
+LimitCORE=0
+TasksMax=infinity
+OOMScoreAdjust=-900
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

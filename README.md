@@ -4,7 +4,7 @@
 
 Moat is a node daemon for people who build their own hosting panel: game servers, Discord bots and websites. Install it on a VPS or dedicated server, and every server you create gets hard limits that a misbehaving or malicious tenant cannot get around.
 
-> Status: stage 5 — isolation core, supervisor daemon, HTTP/WebSocket API with a TypeScript SDK, file manager, SFTP, networking, a TLS reverse proxy, backups (local or S3) and metrics. Hardening and the first release come next.
+> Status: 0.1.0 — isolation core, supervisor daemon, HTTP/WebSocket API with a TypeScript SDK, file manager, SFTP, networking, a TLS reverse proxy, backups (local or S3) and metrics. See the [changelog](CHANGELOG.md) and the [security model](SECURITY.md).
 
 ## The problem
 
@@ -38,7 +38,7 @@ PASS  disk-fill: stopped by the kernel: 'ENOSPC po 232 MB', host grew 0 MB durin
 PASS  disk-prealloc: quota space was reserved up front
 PASS  tmp-fill: /tmp stopped at 32 MB
 PASS  rootfs: writes outside the data dir and /tmp are refused
-PASS  inodes: stopped after 2037 files (filesystem limit 2048)
+PASS  inodes: stopped after 2037 files (limit 2048)
 PASS  log-spam: container log stays under the cap
 PASS  fork-bomb: peaked at 64 pids, 230 forks refused, host responsive
 PASS  memory: OOM-killed inside its own cgroup
@@ -55,6 +55,16 @@ PASS  io: 100 MB took 10 s (about 10 MB/s)
 - `iptables`, and `tc` from iproute2 for bandwidth limits
 
 Run `moat check` to see what your host supports.
+
+## Install
+
+```sh
+curl -fsSL https://github.com/33dew/moat/releases/latest/download/install.sh | sudo sh
+```
+
+The script downloads the static binary for x86_64 or aarch64, checks its SHA-256, installs missing host tools (`e2fsprogs`, `iptables`, `iproute2`), runs `moat check`, installs the systemd unit and prints the node token. Run it again to upgrade: servers keep running while the daemon restarts. Set `MOAT_VERSION=0.1.0` to pin a version and `MOAT_API_DOMAIN=node1.example.com` to serve the API over HTTPS from the start.
+
+To build from source you need Docker: `./scripts/build-linux.sh` produces a static binary in `target/linux/moat`.
 
 ## Usage
 
@@ -85,6 +95,7 @@ moat rm mc1
 | `status` / `list` / `path` | Inspect servers, usage and their data directory |
 | `daemon` | Supervisor and API: restores servers after a reboot, restarts crashed ones, serves the panel API |
 | `token` | Prints the node token or mints a server token |
+| `config` | Shows or changes node settings (`moat config api_domain node1.example.com`, `moat config block_private true`, `moat config listen --unset`) |
 | `backup` / `backups` / `restore` | Archive a server's data (`--name`, `--ignore`), list its backups, restore one into a stopped server (`--truncate` empties the data first) |
 
 ### Install scripts
@@ -93,11 +104,15 @@ The script runs with the server's data mounted at `/mnt/server`, as the server's
 
 ### The daemon
 
+The install script sets it up as a systemd service. By hand:
+
 ```sh
 install -m 755 moat /usr/local/bin/moat
 install -m 644 scripts/moat.service /etc/systemd/system/moat.service
 systemctl enable --now moat
 ```
+
+Settings live in `/var/lib/moat/config.json` and are changed with `moat config <key> <value>` followed by `systemctl restart moat`. Command-line flags of `moat daemon` override them for one run.
 
 On start it remounts every server volume, recreates containers whose configuration changed and starts servers that should be running. While running it watches Docker events: a server that exits unexpectedly is restarted with exponential backoff, and after 5 crashes in 10 minutes it is marked as crashed and left stopped. Stopping the daemon never stops servers.
 
@@ -258,9 +273,25 @@ const { points } = await moat.history("bot1", "24h");
 const event = await verifyWebhook(rawBody, req.headers["x-moat-signature"], process.env.MOAT_TOKEN!);
 ```
 
-### TLS
+### TLS for the API
 
-The API speaks plain HTTP. Put it behind a reverse proxy with TLS (Caddy, nginx) or bind it to a private network (`--listen 10.0.0.5:8080`, WireGuard, Tailscale). Never expose the node token over plain HTTP.
+The API itself speaks plain HTTP, and the daemon warns when it listens on a public address. Let the built-in proxy serve it over HTTPS instead:
+
+```sh
+moat config api_domain node1.example.com
+moat config listen 127.0.0.1:8080
+systemctl restart moat
+```
+
+Point the domain's DNS at the node and keep ports 80 and 443 open: Moat gets a Let's Encrypt certificate, renews it and forwards `https://node1.example.com` (WebSockets included) to the API. No server can claim that domain as a site. A reverse proxy of your own (Caddy, nginx) or a private network (`--listen 10.0.0.5:8080`, WireGuard, Tailscale) work as well. Never send the node token over plain HTTP.
+
+### Limits that protect the node
+
+- An address that sends 10 wrong SFTP passwords is blocked for 15 minutes.
+- A server can have at most 32 file operations and SFTP sessions at a time; more get `429`. Each helper is limited to 1 GiB of address space.
+- The API and the proxy drop clients that do not send their request headers within 30 s and cap concurrent connections.
+
+See [SECURITY.md](SECURITY.md) for the threat model and how to report a vulnerability.
 
 ## Development
 
@@ -273,15 +304,17 @@ The API speaks plain HTTP. Put it behind a reverse proxy with TLS (Caddy, nginx)
 ./scripts/vm-tools.sh
 ./scripts/vm-acme.sh start
 ./scripts/vm-daemon.sh start --webhook-url http://127.0.0.1:9099/ --sftp-listen 127.0.0.1:2022 \
-    --proxy-http 127.0.0.1:18081 --proxy-https 127.0.0.1:18443 \
-    --acme-directory https://127.0.0.1:14000/dir --acme-ca /var/lib/moat-dev/pebble.minica.pem
+    --proxy-http 127.0.0.1:18081 --proxy-https 127.0.0.1:18443 --port-range 25600-25700 \
+    --acme-directory https://127.0.0.1:14000/dir --acme-ca /var/lib/moat-dev/pebble.minica.pem \
+    --api-domain api.moat.test
 export MOAT_TOKEN=$(./scripts/vm-daemon.sh token | tail -1)
 ./scripts/vm-node.sh /tests/api.mjs
 ./scripts/vm-node.sh /tests/files.mjs
 docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e ACME=1 -e MOAT_URL=http://127.0.0.1:18080 node:22-alpine node /tests/net.mjs
-docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 alpine:3.20 sh /tests/sftp.sh
+docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e API_DOMAIN=api.moat.test -e MOAT_URL=http://127.0.0.1:18080 node:22-alpine node /tests/hardening.mjs
 (cd sdk/ts && npm i && npm run build) && ./scripts/vm-node.sh /tests/sdk.mjs
 ./scripts/vm-node.sh /tests/backups.mjs
+docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 alpine:3.20 sh /tests/sftp.sh
 ./scripts/vm-daemon.sh stop
 
 ./scripts/vm-s3.sh start
@@ -291,7 +324,9 @@ S3=1 ./scripts/vm-node.sh /tests/backups.mjs
 ./scripts/vm-daemon.sh stop
 ```
 
-On macOS these run inside the Docker Desktop Linux VM. `vm-tools.sh` adds `tc` to the VM and `vm-acme.sh` runs Pebble, Let's Encrypt's test CA, so certificates are issued over a real HTTP-01 challenge. `vm-s3.sh` runs SeaweedFS as a local S3 endpoint and points the dev config at it.
+On macOS these run inside the Docker Desktop Linux VM. `vm-tools.sh` adds `tc` to the VM and `vm-acme.sh` runs Pebble, Let's Encrypt's test CA, so certificates are issued over a real HTTP-01 challenge. `vm-s3.sh` runs SeaweedFS as a local S3 endpoint and points the dev config at it. `sftp.sh` ends with a brute-force test that blocks 127.0.0.1 from SFTP for 15 minutes, so run it last or restart the daemon before running it again.
+
+CI (`.github/workflows/ci.yml`) runs clippy, the unit tests, the SDK type check and every suite above on a GitHub runner, once with loop images and once on XFS with project quotas. Pushing a `v*` tag builds static x86_64 and aarch64 binaries and publishes them with `install.sh` and `SHA256SUMS` as a GitHub release.
 
 ## License
 

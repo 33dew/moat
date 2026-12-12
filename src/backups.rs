@@ -195,7 +195,8 @@ impl Store<'_> {
     async fn write(&self, s: &Server, b: &Backup, allowance: u64) -> Result<(u64, String)> {
         let mut args = vec!["backup"];
         args.extend(b.ignore.iter().map(String::as_str));
-        let mut child = crate::jail::command(s, &args)?.spawn()?;
+        let (mut cmd, _slot) = crate::jail::command(s, &args)?;
+        let mut child = cmd.spawn()?;
         let mut out = child.stdout.take().context("no stdout")?;
         let mut stderr = child.stderr.take().context("no stderr")?;
         let err_task = tokio::spawn(async move {
@@ -269,7 +270,7 @@ impl Store<'_> {
 
     pub async fn restore(&self, s: &Server, b: &Backup, truncate: bool) -> Result<serde_json::Value> {
         let mut reader = self.open(&s.spec.id, b).await?;
-        let mut cmd = crate::jail::command(s, &["restore", if truncate { "truncate" } else { "merge" }])?;
+        let (mut cmd, _slot) = crate::jail::command(s, &["restore", if truncate { "truncate" } else { "merge" }])?;
         cmd.stdin(Stdio::piped());
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().context("no stdin")?;

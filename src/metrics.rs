@@ -244,7 +244,7 @@ impl Metrics {
             let _ = writeln!(out, "{full} {v}");
         }
         help(&mut out, "moat_build_info", "gauge", "Moat version");
-        let _ = writeln!(out, "moat_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(out, "moat_build_info{{version=\"{}\"}} 1", crate::VERSION);
         out
     }
 }

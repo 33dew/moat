@@ -52,7 +52,8 @@ fn helper_error(stderr: &[u8]) -> ApiError {
 }
 
 async fn op(s: &Server, args: &[&str], timeout: Duration) -> R<Value> {
-    let child = crate::jail::command(s, args)?.spawn().map_err(anyhow::Error::from)?;
+    let (mut cmd, _slot) = crate::jail::command(s, args)?;
+    let child = cmd.spawn().map_err(anyhow::Error::from)?;
     let out = tokio::time::timeout(timeout, child.wait_with_output()).await.map_err(|_| err(StatusCode::GATEWAY_TIMEOUT, "file operation timed out"))?.map_err(anyhow::Error::from)?;
     if !out.status.success() {
         return Err(helper_error(&out.stderr));
@@ -77,7 +78,8 @@ async fn stat(State(app): St, Path(id): Path<String>, Query(q): Query<PathQuery>
 async fn download(State(app): St, Path(id): Path<String>, Query(q): Query<PathQuery>, headers: HeaderMap) -> R<Response> {
     let s = prepare(&app, &headers, &q.token(), &id, "files.read").await?;
     let path = q.path();
-    let mut child = crate::jail::command(&s, &["read", &path])?.spawn().map_err(anyhow::Error::from)?;
+    let (mut cmd, slot) = crate::jail::command(&s, &["read", &path])?;
+    let mut child = cmd.spawn().map_err(anyhow::Error::from)?;
     let mut stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?);
     let mut first = String::new();
     stdout.read_line(&mut first).await.map_err(anyhow::Error::from)?;
@@ -89,15 +91,15 @@ async fn download(State(app): St, Path(id): Path<String>, Query(q): Query<PathQu
         let _ = child.wait().await;
         return Err(helper_error(&e));
     };
-    let stream = futures_util::stream::unfold((stdout, child), |(mut r, child)| async move {
+    let stream = futures_util::stream::unfold((stdout, child, slot), |(mut r, child, slot)| async move {
         let mut buf = vec![0u8; 64 * 1024];
         match r.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), (r, child)))
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), (r, child, slot)))
             }
-            Err(e) => Some((Err(e), (r, child))),
+            Err(e) => Some((Err(e), (r, child, slot))),
         }
     });
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().replace(['"', '\\', '\r', '\n'], "_")).unwrap_or_else(|| "download".into());
@@ -114,7 +116,7 @@ async fn download(State(app): St, Path(id): Path<String>, Query(q): Query<PathQu
 async fn upload(State(app): St, Path(id): Path<String>, Query(q): Query<PathQuery>, headers: HeaderMap, body: Body) -> R<Response> {
     let s = prepare(&app, &headers, &q.token(), &id, "files").await?;
     let path = q.path.clone().ok_or_else(|| err(StatusCode::BAD_REQUEST, "path is required"))?;
-    let mut cmd = crate::jail::command(&s, &["write", &path])?;
+    let (mut cmd, _slot) = crate::jail::command(&s, &["write", &path])?;
     cmd.stdin(Stdio::piped());
     let mut child = cmd.spawn().map_err(anyhow::Error::from)?;
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?;

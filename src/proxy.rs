@@ -157,6 +157,10 @@ impl Proxy {
                 routes.insert(site.domain.clone(), Route { server: s.spec.id.clone(), port: site.port, tls: site.tls });
             }
         }
+        if let Some(d) = &self.cfg.api_domain {
+            let port = crate::net::port_of_listen(&self.cfg.listen).unwrap_or(8080);
+            routes.insert(d.clone(), Route { server: String::new(), port, tls: Tls::Auto });
+        }
         let mut certs = HashMap::new();
         for (domain, r) in &routes {
             if r.tls == Tls::Off {
@@ -224,6 +228,14 @@ impl Proxy {
     }
 
     async fn backend(&self, server: &str) -> Option<String> {
+        if server.is_empty() {
+            let ip = self.cfg.listen.parse::<SocketAddr>().map(|a| a.ip()).ok().filter(|ip| !ip.is_unspecified());
+            return Some(match ip {
+                Some(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+                Some(v4) => v4.to_string(),
+                None => "127.0.0.1".into(),
+            });
+        }
         if let Some((ip, at)) = self.ips.lock().unwrap().get(server)
             && at.elapsed() < Duration::from_secs(5)
         {
@@ -330,14 +342,18 @@ impl Proxy {
                 match self.issue(&domain).await {
                     Ok(()) => {
                         self.errors.write().unwrap().remove(&domain);
-                        crate::daemon::log(&server, &format!("certificate issued for {domain}"));
-                        self.bus.publish("site.certificate_issued", &server, json!({ "domain": domain }));
+                        crate::daemon::log(if server.is_empty() { "-" } else { &server }, &format!("certificate issued for {domain}"));
+                        if !server.is_empty() {
+                            self.bus.publish("site.certificate_issued", &server, json!({ "domain": domain }));
+                        }
                         changed = true;
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
-                        crate::daemon::log(&server, &format!("certificate for {domain} failed: {msg}"));
-                        self.bus.publish("site.certificate_failed", &server, json!({ "domain": domain, "error": msg }));
+                        crate::daemon::log(if server.is_empty() { "-" } else { &server }, &format!("certificate for {domain} failed: {msg}"));
+                        if !server.is_empty() {
+                            self.bus.publish("site.certificate_failed", &server, json!({ "domain": domain, "error": msg }));
+                        }
                         self.errors.write().unwrap().insert(domain, (now(), msg));
                     }
                 }
@@ -427,7 +443,7 @@ impl Proxy {
     }
 }
 
-fn builder() -> hyper_util::server::conn::auto::Builder<TokioExecutor> {
+pub(crate) fn builder() -> hyper_util::server::conn::auto::Builder<TokioExecutor> {
     let mut b = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     b.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(30));
     b
@@ -436,7 +452,10 @@ fn builder() -> hyper_util::server::conn::auto::Builder<TokioExecutor> {
 async fn serve_http(proxy: Arc<Proxy>, listener: tokio::net::TcpListener) {
     let limit = Arc::new(tokio::sync::Semaphore::new(8192));
     loop {
-        let Ok((stream, peer)) = listener.accept().await else { continue };
+        let Ok((stream, peer)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
         let Ok(permit) = limit.clone().acquire_owned().await else { return };
         let p = proxy.clone();
         tokio::spawn(async move {
@@ -457,7 +476,10 @@ async fn serve_https(proxy: Arc<Proxy>, listener: tokio::net::TcpListener) -> Re
     let limit = Arc::new(tokio::sync::Semaphore::new(8192));
     tokio::spawn(async move {
         loop {
-            let Ok((stream, peer)) = listener.accept().await else { continue };
+            let Ok((stream, peer)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
             let Ok(permit) = limit.clone().acquire_owned().await else { return };
             let (p, acceptor) = (proxy.clone(), acceptor.clone());
             tokio::spawn(async move {

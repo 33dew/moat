@@ -21,9 +21,20 @@ info:
 
     Sizes in requests accept a number of bytes or a string with a unit
     (`"512M"`, `"10G"`). Responses always use bytes.
+
+    A server can run at most 32 file operations, downloads, uploads, backups and
+    SFTP sessions at a time; above that, file endpoints answer `429`. Clients
+    that do not send their request headers within 30 s are disconnected.
+
+    The API is plain HTTP on the node. With `api_domain` set
+    (`moat config api_domain node1.example.com`) the node also serves it at
+    `https://<api_domain>` through its built-in proxy with a Let's Encrypt
+    certificate.
   license:
     name: MIT
 servers:
+  - url: https://node1.example.com
+    description: api_domain through the built-in proxy
   - url: http://localhost:8080
 security:
   - node: []

@@ -1,0 +1,63 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static binary
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          grep -q "^version = \"$VERSION\"" Cargo.toml || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml"; exit 1; }
+          mkdir -p out
+          docker run --rm -v "$PWD":/src:ro -v "$PWD/out":/out -w /src -e CARGO_TARGET_DIR=/tmp/target \
+            -e MOAT_VERSION="$VERSION ($(git rev-parse --short HEAD))" rust:1-alpine sh -ec '
+              apk add -q --no-cache musl-dev
+              cargo build --release --locked
+              cp /tmp/target/release/moat /out/moat-${{ matrix.arch }}-linux'
+          file out/moat-${{ matrix.arch }}-linux
+          ./out/moat-${{ matrix.arch }}-linux --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moat-${{ matrix.arch }}-linux
+          path: out/moat-${{ matrix.arch }}-linux
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp scripts/install.sh scripts/moat.service dist/
+          cd dist
+          sha256sum moat-* install.sh moat.service > SHA256SUMS
+          cat SHA256SUMS
+          awk -v v="## ${GITHUB_REF_NAME#v}" '$0 ~ "^## " { if (p) exit; if (index($0, v) == 1) { p = 1; next } } p' ../CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "See CHANGELOG.md" > notes.md
+          gh release create "$GITHUB_REF_NAME" --title "Moat $GITHUB_REF_NAME" --notes-file notes.md \
+            moat-x86_64-linux moat-aarch64-linux install.sh moat.service SHA256SUMS

@@ -32,7 +32,12 @@ if run_server t-fill --image node:22-alpine --disk 256M --memory 256M -- node fi
     log=$(moat logs t-fill --tail 5 | tr '\r' '\n' | grep -E "BLAD|ZAPISANO" | tail -1)
     used=$(moat status t-fill | awk '$1=="disk" {print $2, $3}')
     case "$log" in *ENOSPC*|*EDQUOT*) ok disk-fill "stopped by the kernel: '$log', server disk $used, host grew $((after - before)) MB during the run" ;; *) bad disk-fill "writer was not stopped: $w / $log" ;; esac
-    [ $((after - before)) -le 8 ] && ok disk-prealloc "quota space was reserved up front (host +$((after - before)) MB while writing)" || bad disk-prealloc "host disk grew $((after - before)) MB while writing"
+    backend=$(moat status t-fill | awk '$1=="backend" {print $2}')
+    if [ "$backend" = Project ]; then
+        [ $((after - before)) -le 264 ] && ok disk-host "project quota: the host grew only by the quota (+$((after - before)) MB for a 256 MB disk)" || bad disk-host "host disk grew $((after - before)) MB with a 256 MB quota"
+    else
+        [ $((after - before)) -le 8 ] && ok disk-prealloc "quota space was reserved up front (host +$((after - before)) MB while writing)" || bad disk-prealloc "host disk grew $((after - before)) MB while writing"
+    fi
     cleanup t-fill
 fi
 
@@ -58,7 +63,7 @@ if run_server t-inodes --image alpine:3.20 --inodes 2000 -- sh -c 'i=0; while to
     moat start t-inodes >/dev/null; moat wait t-inodes --timeout 180 >/dev/null
     n=$(moat logs t-inodes --tail 3 | sed -n 's/created=//p')
     lim=$(moat status t-inodes | awk '$1=="inodes" {print $4}')
-    [ -n "$n" ] && [ -n "$lim" ] && [ "$n" -lt "$lim" ] && ok inodes "stopped after $n files (filesystem limit $lim, rounded up from 2000 by ext4)" || bad inodes "created=$n limit=$lim"
+    [ -n "$n" ] && [ -n "$lim" ] && [ "$n" -lt "$lim" ] && ok inodes "stopped after $n files (limit $lim)" || bad inodes "created=$n limit=$lim"
     cleanup t-inodes
 fi
 

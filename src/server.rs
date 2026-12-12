@@ -43,7 +43,10 @@ pub async fn install(layout: &Layout, d: &Docker, s: &mut Server) -> Result<()> 
     s.io_device = sys::block_device_for(Path::new(&s.data_dir));
     let dir = layout.install_dir(&s.spec.id);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("install.sh"), inst.script.replace("\r\n", "\n"))?;
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let script = dir.join("install.sh");
+    std::fs::write(&script, inst.script.replace("\r\n", "\n"))?;
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
     s.installed = false;
     layout.save(s)?;
     s.install_error = None;

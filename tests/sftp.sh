@@ -84,5 +84,16 @@ del=$(api -o /dev/null -w '%{http_code}' -X DELETE "$API/api/servers/$ID")
 [ "$del" = "204" ] && ok delete-with-session "server deleted while an SFTP session was open" || bad delete-with-session "$del"
 wait
 
+api -X POST "$API/api/servers" -d '{"id":"'$ID'","image":"alpine:3.20","cmd":["sleep","infinity"],"limits":{"memory":"64M","disk":"64M"}}' >/dev/null
+before=$(run "$MOAT_TOKEN" "$ID" "pwd" | grep -c "Remote working directory")
+for i in $(seq 1 11); do run "wrong-password-$i" "$ID" "pwd" >/dev/null; done
+after=$(run "$MOAT_TOKEN" "$ID" "pwd")
+if [ "$before" = 1 ] && ! echo "$after" | grep -q "Remote working directory"; then
+    ok brute-force "after 10 wrong passwords the address is blocked, even the right password is refused for 15 min"
+else
+    bad brute-force "before=$before after=$after"
+fi
+api -X DELETE "$API/api/servers/$ID" >/dev/null
+
 echo "== summary: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

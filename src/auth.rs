@@ -54,6 +54,33 @@ pub fn verify(key: &str, token: &str, now: u64) -> Result<Claims> {
     Ok(c)
 }
 
+pub const MAX_FAILURES: u32 = 10;
+pub const BLOCK_SECS: u64 = 900;
+
+#[derive(Default)]
+pub struct Throttle {
+    seen: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (u32, u64)>>,
+}
+
+impl Throttle {
+    pub fn blocked(&self, ip: std::net::IpAddr, now: u64) -> bool {
+        self.seen.lock().unwrap().get(&ip).is_some_and(|(n, since)| *n >= MAX_FAILURES && now - since < BLOCK_SECS)
+    }
+
+    pub fn fail(&self, ip: std::net::IpAddr, now: u64) -> bool {
+        let mut m = self.seen.lock().unwrap();
+        if m.len() > 100_000 {
+            m.retain(|_, (_, since)| now - *since < BLOCK_SECS);
+        }
+        let e = m.entry(ip).or_insert((0, now));
+        if now - e.1 >= BLOCK_SECS {
+            *e = (0, now);
+        }
+        e.0 += 1;
+        e.0 == MAX_FAILURES
+    }
+}
+
 pub fn constant_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -86,6 +113,23 @@ mod tests {
         assert!(verify("secret", &parts.join("."), 150).is_err());
         let none = format!("{}.{}.", B64.encode(br#"{"alg":"none"}"#), parts[1]);
         assert!(verify("secret", &none, 150).is_err());
+    }
+
+    #[test]
+    fn throttle_blocks_after_failures_and_expires() {
+        let t = Throttle::default();
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let other: std::net::IpAddr = "203.0.113.8".parse().unwrap();
+        for i in 1..MAX_FAILURES {
+            assert!(!t.fail(ip, 1000 + i as u64));
+        }
+        assert!(!t.blocked(ip, 1010));
+        assert!(t.fail(ip, 1010));
+        assert!(t.blocked(ip, 1011));
+        assert!(!t.blocked(other, 1011));
+        assert!(!t.blocked(ip, 1001 + BLOCK_SECS));
+        t.fail(ip, 1000 + BLOCK_SECS);
+        assert!(!t.blocked(ip, 1001 + BLOCK_SECS));
     }
 
     #[test]

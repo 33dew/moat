@@ -21,6 +21,7 @@ struct Shared {
     layout: Arc<Layout>,
     cfg: Config,
     http: reqwest::Client,
+    throttle: auth::Throttle,
 }
 
 #[derive(Clone)]
@@ -95,12 +96,28 @@ impl SshSession {
         log("-", &format!("sftp login failed for {user} from {}", self.ip()));
         Auth::reject()
     }
+
+    fn blocked(&self) -> bool {
+        self.peer.is_some_and(|p| self.shared.throttle.blocked(p.ip(), spec::now()))
+    }
+
+    fn failed_password(&self, user: &str) -> Auth {
+        if let Some(p) = self.peer
+            && self.shared.throttle.fail(p.ip(), spec::now())
+        {
+            log("-", &format!("sftp: {} blocked for {} s after {} failed passwords", p.ip(), auth::BLOCK_SECS, auth::MAX_FAILURES));
+        }
+        self.reject(user)
+    }
 }
 
 impl russh::server::Handler for SshSession {
     type Error = anyhow::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth> {
+        if self.blocked() {
+            return Ok(Auth::reject());
+        }
         let id = server_of(user).to_string();
         if exists(&self.shared.layout, &id) {
             if auth::constant_eq(password, &self.shared.cfg.token) {
@@ -116,11 +133,14 @@ impl russh::server::Handler for SshSession {
         }
         match self.callback(user, Some(password), None).await {
             Some(l) => Ok(self.accept(user, l)),
-            None => Ok(self.reject(user)),
+            None => Ok(self.failed_password(user)),
         }
     }
 
     async fn auth_publickey(&mut self, user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth> {
+        if self.blocked() {
+            return Ok(Auth::reject());
+        }
         let k = key.public_key.to_openssh().ok();
         match self.callback(user, None, k).await {
             Some(l) => Ok(self.accept(user, l)),
@@ -161,7 +181,7 @@ impl russh::server::Handler for SshSession {
             session.channel_failure(channel_id)?;
             return Ok(());
         }
-        let child = match spawn(&self.shared.layout, &login.server, login.read_only).await {
+        let (child, slot) = match spawn(&self.shared.layout, &login.server, login.read_only).await {
             Ok(c) => c,
             Err(e) => {
                 log(&login.server, &format!("sftp session failed: {e:#}"));
@@ -173,6 +193,7 @@ impl russh::server::Handler for SshSession {
         let id = login.server.clone();
         tokio::spawn(async move {
             let mut child = child;
+            let _slot = slot;
             let (Some(out), Some(inp)) = (child.stdout.take(), child.stdin.take()) else { return };
             let mut pipe = tokio::io::join(out, inp);
             let mut stream = channel.into_stream();
@@ -188,7 +209,7 @@ impl russh::server::Handler for SshSession {
     }
 }
 
-async fn spawn(layout: &Arc<Layout>, id: &str, read_only: bool) -> Result<tokio::process::Child> {
+async fn spawn(layout: &Arc<Layout>, id: &str, read_only: bool) -> Result<(tokio::process::Child, crate::jail::Slot)> {
     let (l, i) = (layout.clone(), id.to_string());
     let s: Server = tokio::task::spawn_blocking(move || -> Result<Server> {
         let s = l.load(&i)?;
@@ -196,9 +217,9 @@ async fn spawn(layout: &Arc<Layout>, id: &str, read_only: bool) -> Result<tokio:
         Ok(s)
     })
     .await??;
-    let mut cmd = crate::jail::command(&s, &["sftp", if read_only { "ro" } else { "rw" }])?;
+    let (mut cmd, slot) = crate::jail::command(&s, &["sftp", if read_only { "ro" } else { "rw" }])?;
     cmd.stdin(Stdio::piped()).stderr(Stdio::null());
-    Ok(cmd.spawn()?)
+    Ok((cmd.spawn()?, slot))
 }
 
 fn host_key(root: &Path) -> Result<PrivateKey> {
@@ -229,7 +250,7 @@ pub async fn start(layout: Arc<Layout>, cfg: Config) -> Result<()> {
     };
     let listener = tokio::net::TcpListener::bind(&cfg.sftp_listen).await.with_context(|| format!("listen on {}", cfg.sftp_listen))?;
     log("-", &format!("sftp listening on {} (host key {fp})", cfg.sftp_listen));
-    let shared = Arc::new(Shared { layout, cfg, http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()? });
+    let shared = Arc::new(Shared { layout, cfg, http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?, throttle: Default::default() });
     let mut server = SshServer(shared);
     tokio::spawn(async move {
         if let Err(e) = server.run_on_socket(Arc::new(config), &listener).await {

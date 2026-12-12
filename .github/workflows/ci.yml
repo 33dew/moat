@@ -1,0 +1,102 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clippy and unit tests
+        run: |
+          docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/tmp/target rust:1-alpine sh -ec '
+            apk add -q --no-cache musl-dev
+            rustup component add clippy >/dev/null 2>&1
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo test --locked'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: SDK types
+        working-directory: sdk/ts
+        run: npm ci && npx tsc --noEmit
+      - name: OpenAPI
+        run: npx -y @redocly/cli@latest lint docs/openapi.yaml
+      - name: Shell scripts
+        run: for f in scripts/*.sh tests/*.sh; do sh -n "$f"; done
+
+  integration:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [loop, project]
+    env:
+      VMDIR: /var/lib/moat-dev
+      MOAT_ROOT: /var/lib/moat-dev/root
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: mkdir -p target/linux && ./scripts/build-linux.sh
+      - name: Host tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xfsprogs iproute2 iptables e2fsprogs >/dev/null
+      - name: Data root
+        run: |
+          sudo mkdir -p "$VMDIR/bin" "$MOAT_ROOT"
+          if [ "${{ matrix.backend }}" = project ]; then
+            sudo truncate -s 8G /mnt/moat-xfs.img
+            sudo mkfs.xfs -q /mnt/moat-xfs.img
+            sudo mount -o loop,prjquota /mnt/moat-xfs.img "$MOAT_ROOT"
+          fi
+          sudo install -m 755 target/linux/moat "$VMDIR/bin/moat"
+          sudo rm -rf "$VMDIR/tests" && sudo cp -r tests "$VMDIR/tests"
+          echo "$VMDIR/bin" >> "$GITHUB_PATH"
+      - name: moat check
+        run: |
+          sudo env PATH="$PATH" MOAT_ROOT="$MOAT_ROOT" moat check | tee check.txt
+          if [ "${{ matrix.backend }}" = project ]; then grep -q "project quotas" check.txt && ! grep -q "not enabled" check.txt; fi
+      - name: Abuse tests
+        run: sudo env PATH="$PATH" MOAT_ROOT="$MOAT_ROOT" sh "$VMDIR/tests/abuse.sh"
+      - name: Lifecycle tests
+        run: sudo env PATH="$PATH" MOAT_ROOT="$MOAT_ROOT" sh "$VMDIR/tests/lifecycle.sh"
+      - name: Start daemon
+        run: |
+          HTTP_PORT=18081 HTTPS_PORT=18443 ./scripts/vm-acme.sh start
+          sudo env PATH="$PATH" MOAT_ROOT="$MOAT_ROOT" sh -c 'umask 077; exec moat daemon --listen 127.0.0.1:18080 \
+            --webhook-url http://127.0.0.1:9099/ --sftp-listen 127.0.0.1:2022 \
+            --proxy-http 127.0.0.1:18081 --proxy-https 127.0.0.1:18443 --port-range 25600-25700 \
+            --acme-directory https://127.0.0.1:14000/dir --acme-ca /var/lib/moat-dev/pebble.minica.pem \
+            --api-domain api.moat.test' > daemon.log 2>&1 &
+          for _ in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:18080/api/system && break; sleep 1; done
+          echo "MOAT_TOKEN=$(sudo env PATH="$PATH" MOAT_ROOT="$MOAT_ROOT" moat token)" >> "$GITHUB_ENV"
+      - name: API tests
+        run: |
+          (cd sdk/ts && npm ci && npm run build)
+          node_run() { docker run --rm --network host -v "$PWD/tests":/tests:ro -v "$PWD/sdk/ts/dist":/sdk:ro -e MOAT_TOKEN -e ACME=1 -e API_DOMAIN=api.moat.test -e MOAT_URL=http://127.0.0.1:18080 node:22-alpine node "$@"; }
+          node_run /tests/api.mjs
+          node_run /tests/files.mjs
+          node_run /tests/backups.mjs
+          node_run /tests/net.mjs
+          node_run /tests/hardening.mjs
+          node_run /tests/sdk.mjs
+          docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 alpine:3.20 sh /tests/sftp.sh
+      - name: Daemon log
+        if: always()
+        run: cat daemon.log 2>/dev/null | tail -200 || true

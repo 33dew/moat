@@ -44,7 +44,8 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+        let code = if e.is::<crate::jail::TooMany>() { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::INTERNAL_SERVER_ERROR };
+        ApiError(code, format!("{e:#}"))
     }
 }
 
@@ -321,6 +322,9 @@ fn sites_in(app: &App, id: &str, want: Vec<SiteIn>) -> R<Vec<spec::Site>> {
         if w.port == 0 {
             return Err(err(StatusCode::BAD_REQUEST, "site port must be 1-65535"));
         }
+        if app.cfg.api_domain.as_deref() == Some(domain.as_str()) {
+            return Err(err(StatusCode::CONFLICT, format!("{domain} is the api domain of this node")));
+        }
         if let Some(other) = taken.get(&domain) {
             return Err(err(StatusCode::CONFLICT, format!("{domain} is already used by {other}")));
         }
@@ -368,7 +372,7 @@ async fn system(State(app): St, headers: HeaderMap) -> R<Json<Value>> {
     let allocated: u64 = servers.iter().map(|s| s.spec.limits.disk).sum();
     let allocated_memory: u64 = servers.iter().map(|s| s.spec.limits.memory).sum();
     Ok(Json(json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::VERSION,
         "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         "memory_total": mem,
         "memory_allocated": allocated_memory,

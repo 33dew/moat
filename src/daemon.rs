@@ -118,11 +118,12 @@ pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts
             let app = Arc::new(App { layout: layout.clone(), docker: d.clone(), cfg: opts.cfg.clone(), bus: bus.clone(), busy: Default::default(), proxy, net_lock: Default::default(), metrics: Some(metrics.clone()) });
             let listener = tokio::net::TcpListener::bind(&opts.cfg.listen).await.with_context(|| format!("listen on {}", opts.cfg.listen))?;
             log("-", &format!("api listening on {}", opts.cfg.listen));
-            tokio::spawn(async move {
-                if let Err(e) = axum::serve(listener, api::router(app)).await {
-                    eprintln!("api server stopped: {e}");
-                }
-            });
+            tokio::spawn(serve_api(listener, api::router(app)));
+            if let Some(d) = &opts.cfg.api_domain {
+                log("-", &format!("api also served at https://{d} through the proxy"));
+            } else if !is_loopback(&opts.cfg.listen) {
+                log("-", &format!("WARNING: the api on {} is plain HTTP; use --api-domain, a TLS proxy or a private network", opts.cfg.listen));
+            }
             if opts.sftp {
                 crate::sftp::start(layout.clone(), opts.cfg.clone()).await?;
             }
@@ -177,6 +178,30 @@ pub async fn run(layout: Layout, once: bool, policy: Policy, api: Option<ApiOpts
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+fn is_loopback(listen: &str) -> bool {
+    listen.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback()) || listen.starts_with("localhost:")
+}
+
+async fn serve_api(listener: tokio::net::TcpListener, router: axum::Router) {
+    let limit = Arc::new(tokio::sync::Semaphore::new(4096));
+    loop {
+        let stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = limit.clone().acquire_owned().await else { return };
+        let svc = hyper_util::service::TowerToHyperService::new(router.clone());
+        tokio::spawn(async move {
+            let _ = stream.set_nodelay(true);
+            let _ = crate::proxy::builder().serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), svc).await;
+            drop(permit);
+        });
     }
 }
 
