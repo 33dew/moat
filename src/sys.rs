@@ -21,6 +21,7 @@ const FS_XFLAG_PROJINHERIT: u32 = 0x200;
 const LOOP_CTL_GET_FREE: u64 = 0x4C82;
 const LOOP_CONFIGURE: u64 = 0x4C0A;
 const LOOP_CLR_FD: u64 = 0x4C01;
+const LOOP_SET_CAPACITY: u64 = 0x4C07;
 const LO_FLAGS_AUTOCLEAR: u32 = 4;
 const LO_FLAGS_DIRECT_IO: u32 = 16;
 
@@ -182,6 +183,22 @@ pub fn fallocate(path: &Path, size: u64) -> Result<()> {
         let e = io::Error::last_os_error();
         let _ = std::fs::remove_file(path);
         return Err(e).context("fallocate (not enough free space on the host?)");
+    }
+    Ok(())
+}
+
+pub fn fallocate_extend(path: &Path, size: u64) -> Result<()> {
+    let f = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("open {}", path.display()))?;
+    if unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, size as libc::off_t) } < 0 {
+        return Err(io::Error::last_os_error()).context("fallocate (not enough free space on the host?)");
+    }
+    Ok(())
+}
+
+pub fn loop_refresh_capacity(dev: &Path) -> Result<()> {
+    let f = std::fs::OpenOptions::new().read(true).open(dev).with_context(|| format!("open {}", dev.display()))?;
+    if unsafe { libc::ioctl(f.as_raw_fd(), LOOP_SET_CAPACITY as _, 0) } < 0 {
+        return Err(io::Error::last_os_error()).context("LOOP_SET_CAPACITY");
     }
     Ok(())
 }

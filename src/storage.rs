@@ -42,8 +42,25 @@ impl Layout {
         self.root.join("mounts").join(id)
     }
 
+    pub fn install_dir(&self, id: &str) -> PathBuf {
+        self.root.join("install").join(id)
+    }
+
+    pub fn install_log(&self, id: &str) -> PathBuf {
+        self.root.join("logs").join(format!("{id}-install.log"))
+    }
+
+    pub fn lock(&self, id: &str) -> Result<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.servers().join(format!(".{id}.lock")))?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("lock server");
+        }
+        Ok(f)
+    }
+
     pub fn ensure(&self) -> Result<()> {
-        for d in ["servers", "volumes", "images", "mounts"] {
+        for d in ["servers", "volumes", "images", "mounts", "install", "logs"] {
             std::fs::create_dir_all(self.root.join(d)).with_context(|| format!("create {}", self.root.join(d).display()))?;
         }
         Ok(())
@@ -131,7 +148,7 @@ impl Layout {
             }
         };
         sys::chown(&data, uid, gid)?;
-        let server = Server { spec: spec.clone(), backend, projid, io_device: sys::block_device_for(&data), data_dir: data.to_string_lossy().into_owned(), container_id: None };
+        let server = Server { spec: spec.clone(), backend, projid, io_device: sys::block_device_for(&data), data_dir: data.to_string_lossy().into_owned(), container_id: None, desired: Default::default(), installed: false, crashed: false, crashes: Vec::new() };
         self.save(&server)?;
         Ok(server)
     }
@@ -155,6 +172,50 @@ impl Layout {
             Backend::Loop => {
                 let v = sys::statvfs(&self.mountpoint(&s.spec.id))?;
                 Ok(Usage { used: v.total - v.free, limit: v.total, inodes_used: v.files - v.ffree, inodes_limit: v.files })
+            }
+        }
+    }
+
+    pub fn resize(&self, s: &Server, disk: u64, inodes: u64, running: bool) -> Result<()> {
+        match s.backend {
+            Backend::Project => {
+                let u = self.usage(s)?;
+                if disk < u.used || inodes < u.inodes_used {
+                    bail!("server uses {} and {} inodes; the new limit is too small", crate::size::human(u.used), u.inodes_used);
+                }
+                sys::set_project_limits(&self.root.join("volumes"), s.projid.unwrap_or_default(), disk, inodes)
+            }
+            Backend::Loop => {
+                let img = self.image(&s.spec.id);
+                let mnt = self.mountpoint(&s.spec.id);
+                let current = std::fs::metadata(&img)?.len();
+                if disk == current {
+                    return Ok(());
+                }
+                if disk > current {
+                    self.ensure_mounted(s)?;
+                    sys::fallocate_extend(&img, disk)?;
+                    let dev = sys::block_device_for(&mnt).ok_or_else(|| anyhow::anyhow!("cannot find the loop device of {}", mnt.display()))?;
+                    sys::loop_refresh_capacity(Path::new(&dev))?;
+                    return run("resize2fs", &[dev.as_str()]);
+                }
+                if running {
+                    bail!("stop the server before shrinking its disk");
+                }
+                let u = self.usage(s)?;
+                if disk < u.used + (16 << 20) {
+                    bail!("server uses {}; the new size is too small", crate::size::human(u.used));
+                }
+                if sys::is_mountpoint(&mnt) {
+                    sys::umount(&mnt)?;
+                }
+                let img_s = img.to_string_lossy().into_owned();
+                let r = fsck(&img_s).and_then(|_| run("resize2fs", &[&img_s, &format!("{}K", disk / 1024)]));
+                if r.is_ok() {
+                    std::fs::OpenOptions::new().write(true).open(&img)?.set_len(disk)?;
+                }
+                attach(&img, &mnt)?;
+                r
             }
         }
     }
@@ -183,6 +244,9 @@ impl Layout {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(self.install_dir(id));
+        let _ = std::fs::remove_file(self.install_log(id));
+        let _ = std::fs::remove_file(self.servers().join(format!(".{id}.lock")));
         std::fs::remove_file(self.state_file(id)).ok();
         Ok(())
     }
@@ -196,6 +260,22 @@ fn attach(img: &Path, mnt: &Path) -> Result<()> {
     }
     drop(handle);
     r
+}
+
+fn fsck(img: &str) -> Result<()> {
+    let out = Command::new("e2fsck").args(["-f", "-y", img]).output().context("run e2fsck")?;
+    match out.status.code() {
+        Some(0 | 1) => Ok(()),
+        _ => bail!("e2fsck failed: {}", String::from_utf8_lossy(&out.stdout).trim()),
+    }
+}
+
+fn run(bin: &str, args: &[&str]) -> Result<()> {
+    let out = Command::new(bin).args(args).output().with_context(|| format!("run {bin}"))?;
+    if !out.status.success() {
+        bail!("{bin} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 fn mkfs(img: &Path, inodes: u64) -> Result<()> {

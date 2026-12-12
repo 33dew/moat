@@ -1,13 +1,15 @@
+mod daemon;
 mod docker;
 mod host;
+mod server;
 mod size;
 mod spec;
 mod storage;
 mod sys;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use spec::{Backend, Limits, Spec};
+use spec::{Backend, Install, Limits, Spec, Stop};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use storage::Layout;
@@ -35,10 +37,13 @@ enum Cmd {
     Start { id: String },
     Stop {
         id: String,
-        #[arg(long, default_value_t = 10)]
-        timeout: i32,
+        #[arg(long)]
+        timeout: Option<u64>,
     },
+    Restart { id: String },
     Kill { id: String },
+    Install { id: String },
+    Set(Box<SetArgs>),
     Rm { id: String },
     Status { id: String },
     List,
@@ -52,6 +57,20 @@ enum Cmd {
         id: String,
         #[arg(long, default_value_t = 50)]
         tail: usize,
+    },
+    Send {
+        id: String,
+        #[arg(required = true, trailing_var_arg = true)]
+        line: Vec<String>,
+    },
+    Console { id: String },
+    Daemon {
+        #[arg(long)]
+        once: bool,
+        #[arg(long, default_value_t = 5)]
+        max_crashes: usize,
+        #[arg(long, default_value_t = 600)]
+        crash_window: u64,
     },
 }
 
@@ -92,8 +111,51 @@ struct CreateArgs {
     env: Vec<String>,
     #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
     backend: BackendArg,
+    #[arg(long)]
+    install_image: Option<String>,
+    #[arg(long)]
+    install_script: Option<PathBuf>,
+    #[arg(long, default_value = "sh")]
+    install_entrypoint: String,
+    #[arg(long, default_value_t = 900)]
+    install_timeout: u64,
+    #[arg(long, default_value = "SIGTERM")]
+    stop_signal: String,
+    #[arg(long)]
+    stop_command: Option<String>,
+    #[arg(long, default_value_t = 30)]
+    stop_timeout: u64,
     #[arg(last = true)]
     cmd: Vec<String>,
+}
+
+#[derive(Parser)]
+struct SetArgs {
+    id: String,
+    #[arg(long)]
+    cpu: Option<f64>,
+    #[arg(long)]
+    memory: Option<String>,
+    #[arg(long)]
+    disk: Option<String>,
+    #[arg(long)]
+    inodes: Option<u64>,
+    #[arg(long)]
+    pids: Option<i64>,
+    #[arg(long)]
+    nofile: Option<u64>,
+    #[arg(long)]
+    tmp: Option<String>,
+    #[arg(long)]
+    log: Option<String>,
+    #[arg(long)]
+    io_read: Option<String>,
+    #[arg(long)]
+    io_write: Option<String>,
+    #[arg(long)]
+    iops_read: Option<u64>,
+    #[arg(long)]
+    iops_write: Option<u64>,
 }
 
 #[tokio::main]
@@ -105,13 +167,20 @@ async fn main() {
     }
 }
 
+fn opt_size(s: &Option<String>) -> Result<Option<u64>> {
+    s.as_deref().map(size::parse).transpose()
+}
+
+fn default_inodes(disk: u64) -> u64 {
+    (disk / 16384).max(4096)
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let layout = Layout::new(&cli.root);
     match cli.cmd {
         Cmd::Check => {
-            let checks = host::run(&layout).await?;
             let mut failed = false;
-            for ch in &checks {
+            for ch in host::run(&layout).await? {
                 let tag = match ch.level {
                     host::Level::Ok => "  ok ",
                     host::Level::Warn => "warn ",
@@ -128,58 +197,97 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Create(a) => create(&layout, *a).await?,
         Cmd::Start { id } => {
-            let s = layout.load(&id)?;
-            layout.ensure_mounted(&s)?;
-            docker::start(&docker::connect()?, &docker::container_name(&id)).await?;
+            let _g = layout.lock(&id)?;
+            let mut s = layout.load(&id)?;
+            server::start(&layout, &docker::connect()?, &mut s).await?;
             println!("started {id}");
         }
         Cmd::Stop { id, timeout } => {
-            layout.load(&id)?;
-            docker::stop(&docker::connect()?, &docker::container_name(&id), timeout).await?;
+            let _g = layout.lock(&id)?;
+            let mut s = layout.load(&id)?;
+            server::stop(&layout, &docker::connect()?, &mut s, timeout).await?;
             println!("stopped {id}");
         }
+        Cmd::Restart { id } => {
+            let _g = layout.lock(&id)?;
+            let mut s = layout.load(&id)?;
+            let d = docker::connect()?;
+            server::stop(&layout, &d, &mut s, None).await?;
+            server::start(&layout, &d, &mut s).await?;
+            println!("restarted {id}");
+        }
         Cmd::Kill { id } => {
-            layout.load(&id)?;
-            docker::kill(&docker::connect()?, &docker::container_name(&id)).await?;
+            let _g = layout.lock(&id)?;
+            let mut s = layout.load(&id)?;
+            server::kill(&layout, &docker::connect()?, &mut s).await?;
             println!("killed {id}");
         }
+        Cmd::Install { id } => {
+            let _g = layout.lock(&id)?;
+            let mut s = layout.load(&id)?;
+            server::install(&layout, &docker::connect()?, &mut s).await?;
+            println!("installed {id} (log: {})", layout.install_log(&id).display());
+        }
+        Cmd::Set(a) => {
+            let _g = layout.lock(&a.id)?;
+            let mut s = layout.load(&a.id)?;
+            let mut l = s.spec.limits.clone();
+            if let Some(v) = a.cpu {
+                l.cpu = v;
+            }
+            if let Some(v) = opt_size(&a.memory)? {
+                l.memory = v;
+            }
+            if let Some(v) = opt_size(&a.disk)? {
+                if a.inodes.is_none() && l.inodes == default_inodes(l.disk) {
+                    l.inodes = default_inodes(v);
+                }
+                l.disk = v;
+            }
+            if let Some(v) = a.inodes {
+                l.inodes = v;
+            }
+            if let Some(v) = a.pids {
+                l.pids = v;
+            }
+            if let Some(v) = a.nofile {
+                l.nofile = v;
+            }
+            if let Some(v) = opt_size(&a.tmp)? {
+                l.tmp = v;
+            }
+            if let Some(v) = opt_size(&a.log)? {
+                l.log = v;
+            }
+            if let Some(v) = opt_size(&a.io_read)? {
+                l.io_read_bps = (v > 0).then_some(v);
+            }
+            if let Some(v) = opt_size(&a.io_write)? {
+                l.io_write_bps = (v > 0).then_some(v);
+            }
+            if let Some(v) = a.iops_read {
+                l.io_read_iops = (v > 0).then_some(v);
+            }
+            if let Some(v) = a.iops_write {
+                l.io_write_iops = (v > 0).then_some(v);
+            }
+            validate(&l)?;
+            let notes = server::set_limits(&layout, &docker::connect()?, &mut s, l).await?;
+            println!("updated {}{}", a.id, if notes.is_empty() { String::new() } else { format!(": {}", notes.join(", ")) });
+        }
         Cmd::Rm { id } => {
+            let _g = layout.lock(&id)?;
             let s = layout.load(&id)?;
-            docker::remove(&docker::connect()?, &docker::container_name(&id)).await?;
-            layout.destroy(&s)?;
+            server::destroy(&layout, &docker::connect()?, &s).await?;
             println!("removed {id}");
         }
-        Cmd::Status { id } => {
-            let s = layout.load(&id)?;
-            let st = docker::state(&docker::connect()?, &docker::container_name(&id)).await?;
-            let u = layout.usage(&s)?;
-            let l = &s.spec.limits;
-            println!("id          {}", s.spec.id);
-            println!("image       {}", s.spec.image);
-            match st {
-                Some(st) => {
-                    println!("state       {} (exit {}{})", st.status, st.exit_code, if st.oom_killed { ", OOM killed" } else { "" });
-                    if let Some(cg) = docker::cgroup_of(st.pid) {
-                        println!("cgroup      {cg}");
-                    }
-                }
-                None => println!("state       no container"),
-            }
-            println!("backend     {:?}", s.backend);
-            println!("disk        {} / {}", size::human(u.used), size::human(u.limit));
-            println!("inodes      {} / {}", u.inodes_used, u.inodes_limit);
-            println!("cpu         {} cores", l.cpu);
-            println!("memory      {} (no swap)", size::human(l.memory));
-            println!("pids        {}", l.pids);
-            println!("tmp         {}", size::human(l.tmp));
-            println!("log         {}", size::human(l.log));
-            println!("io device   {}", s.io_device.as_deref().unwrap_or("none"));
-            println!("data        {}", s.data_dir);
-        }
+        Cmd::Status { id } => status(&layout, &id).await?,
         Cmd::List => {
+            let d = docker::connect()?;
             for s in layout.load_all()? {
                 let u = layout.usage(&s).ok();
-                println!("{:<24} {:<8} {:>22}  {}", s.spec.id, format!("{:?}", s.backend).to_lowercase(), u.map(|u| format!("{} / {}", size::human(u.used), size::human(u.limit))).unwrap_or_default(), s.spec.image);
+                let st = docker::state(&d, &docker::container_name(&s.spec.id)).await.ok().flatten().map(|x| x.status).unwrap_or_else(|| "none".into());
+                println!("{:<24} {:<9} {:<8} {:>22}  {}", s.spec.id, st, format!("{:?}", s.backend).to_lowercase(), u.map(|u| format!("{} / {}", size::human(u.used), size::human(u.limit))).unwrap_or_default(), s.spec.image);
             }
         }
         Cmd::Path { id } => println!("{}", layout.load(&id)?.data_dir),
@@ -206,6 +314,96 @@ async fn run(cli: Cli) -> Result<()> {
             layout.load(&id)?;
             print!("{}", docker::logs(&docker::connect()?, &docker::container_name(&id), tail).await?);
         }
+        Cmd::Send { id, line } => {
+            layout.load(&id)?;
+            let d = docker::connect()?;
+            if !server::is_running(&d, &id).await? {
+                bail!("{id} is not running");
+            }
+            docker::send(&d, &docker::container_name(&id), &line.join(" ")).await?;
+        }
+        Cmd::Console { id } => console(&layout, &id).await?,
+        Cmd::Daemon { once, max_crashes, crash_window } => {
+            layout.ensure()?;
+            daemon::run(layout, once, daemon::Policy { max_crashes, window: crash_window }).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn status(layout: &Layout, id: &str) -> Result<()> {
+    let s = layout.load(id)?;
+    let st = docker::state(&docker::connect()?, &docker::container_name(id)).await?;
+    let u = layout.usage(&s)?;
+    let l = &s.spec.limits;
+    println!("id          {}", s.spec.id);
+    println!("image       {}", s.spec.image);
+    match st {
+        Some(st) => {
+            println!("state       {} (exit {}{})", st.status, st.exit_code, if st.oom_killed { ", OOM killed" } else { "" });
+            if let Some(cg) = docker::cgroup_of(st.pid) {
+                println!("cgroup      {cg}");
+            }
+        }
+        None => println!("state       no container"),
+    }
+    println!("desired     {:?}{}", s.desired, if s.crashed { " (crashed, auto-restart stopped)" } else { "" });
+    println!("installed   {}", s.installed);
+    println!("crashes     {}", s.crashes.len());
+    println!("backend     {:?}", s.backend);
+    println!("disk        {} / {}", size::human(u.used), size::human(u.limit));
+    println!("inodes      {} / {}", u.inodes_used, u.inodes_limit);
+    println!("cpu         {} cores", l.cpu);
+    println!("memory      {} (no swap)", size::human(l.memory));
+    println!("pids        {}", l.pids);
+    println!("tmp         {}", size::human(l.tmp));
+    println!("log         {}", size::human(l.log));
+    println!("io device   {}", s.io_device.as_deref().unwrap_or("none"));
+    println!("data        {}", s.data_dir);
+    Ok(())
+}
+
+async fn console(layout: &Layout, id: &str) -> Result<()> {
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    layout.load(id)?;
+    let d = docker::connect()?;
+    let mut a = docker::attach(&d, &docker::container_name(id)).await?;
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut out = tokio::io::stdout();
+    loop {
+        tokio::select! {
+            chunk = a.output.next() => match chunk {
+                Some(Ok(c)) => {
+                    out.write_all(&c.into_bytes()).await?;
+                    out.flush().await?;
+                }
+                _ => break,
+            },
+            line = stdin.next_line() => match line? {
+                Some(l) => {
+                    a.input.write_all(format!("{l}\n").as_bytes()).await?;
+                    a.input.flush().await?;
+                }
+                None => break,
+            },
+        }
+    }
+    Ok(())
+}
+
+fn validate(l: &Limits) -> Result<()> {
+    if l.cpu <= 0.0 {
+        bail!("cpu must be greater than 0");
+    }
+    if l.disk < 16 << 20 {
+        bail!("disk must be at least 16M");
+    }
+    if l.memory < 6 << 20 {
+        bail!("memory must be at least 6M");
+    }
+    if l.pids < 8 {
+        bail!("pids must be at least 8");
     }
     Ok(())
 }
@@ -217,41 +415,33 @@ async fn create(layout: &Layout, a: CreateArgs) -> Result<()> {
     if layout.state_file(&a.id).exists() {
         bail!("server {} already exists", a.id);
     }
-    if a.cpu <= 0.0 {
-        bail!("--cpu must be greater than 0");
-    }
     let disk = size::parse(&a.disk)?;
-    if disk < 16 << 20 {
-        bail!("--disk must be at least 16M");
-    }
     let mut env = BTreeMap::new();
     for e in &a.env {
         let (k, v) = e.split_once('=').ok_or_else(|| anyhow::anyhow!("--env expects KEY=VALUE"))?;
         env.insert(k.to_string(), v.to_string());
     }
-    let opt = |s: &Option<String>| s.as_deref().map(size::parse).transpose();
-    let spec = Spec {
-        id: a.id.clone(),
-        image: a.image,
-        cmd: a.cmd,
-        env,
-        user: a.user,
-        mount_path: a.mount_path,
-        limits: Limits {
-            cpu: a.cpu,
-            memory: size::parse(&a.memory)?,
-            disk,
-            inodes: a.inodes.unwrap_or((disk / 16384).max(4096)),
-            pids: a.pids,
-            nofile: a.nofile,
-            tmp: size::parse(&a.tmp)?,
-            log: size::parse(&a.log)?,
-            io_read_bps: opt(&a.io_read)?,
-            io_write_bps: opt(&a.io_write)?,
-            io_read_iops: a.iops_read,
-            io_write_iops: a.iops_write,
-        },
+    let install = match (a.install_image, a.install_script) {
+        (Some(image), Some(p)) => Some(Install { image, entrypoint: a.install_entrypoint, script: std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?, timeout: a.install_timeout }),
+        (None, None) => None,
+        _ => bail!("--install-image and --install-script go together"),
     };
+    let limits = Limits {
+        cpu: a.cpu,
+        memory: size::parse(&a.memory)?,
+        disk,
+        inodes: a.inodes.unwrap_or(default_inodes(disk)),
+        pids: a.pids,
+        nofile: a.nofile,
+        tmp: size::parse(&a.tmp)?,
+        log: size::parse(&a.log)?,
+        io_read_bps: opt_size(&a.io_read)?,
+        io_write_bps: opt_size(&a.io_write)?,
+        io_read_iops: a.iops_read,
+        io_write_iops: a.iops_write,
+    };
+    validate(&limits)?;
+    let spec = Spec { id: a.id.clone(), image: a.image, cmd: a.cmd, env, user: a.user, mount_path: a.mount_path, limits, install, stop: Stop { signal: a.stop_signal, command: a.stop_command, timeout: a.stop_timeout } };
     spec.uid_gid()?;
     layout.ensure()?;
     let backend = match a.backend {
@@ -259,18 +449,22 @@ async fn create(layout: &Layout, a: CreateArgs) -> Result<()> {
         BackendArg::Loop => Backend::Loop,
         BackendArg::Auto => layout.detect_backend().ok_or_else(|| anyhow::anyhow!("no kernel-enforced disk quota available; run `moat check`"))?,
     };
+    let _g = layout.lock(&spec.id)?;
     let d = docker::connect()?;
-    let mut server = layout.provision(&spec, backend)?;
-    match docker::create(&d, &server).await {
-        Ok(cid) => {
-            server.container_id = Some(cid);
-            layout.save(&server)?;
+    let mut s = layout.provision(&spec, backend)?;
+    let r = async {
+        if s.spec.install.is_some() {
+            server::install(layout, &d, &mut s).await?;
+        } else {
+            s.installed = true;
         }
-        Err(e) => {
-            let _ = layout.destroy(&server);
-            return Err(e);
-        }
+        server::ensure_container(layout, &d, &mut s).await
     }
-    println!("created {} ({:?} quota, {} disk, data at {})", spec.id, backend, size::human(disk), server.data_dir);
+    .await;
+    if let Err(e) = r {
+        let _ = server::destroy(layout, &d, &s).await;
+        return Err(e);
+    }
+    println!("created {} ({:?} quota, {} disk, data at {})", spec.id, backend, size::human(disk), s.data_dir);
     Ok(())
 }

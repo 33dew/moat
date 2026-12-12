@@ -4,7 +4,7 @@
 
 Moat is a node daemon for people who build their own hosting panel: game servers, Discord bots and websites. Install it on a VPS or dedicated server, and every server you create gets hard limits that a misbehaving or malicious tenant cannot get around.
 
-> Status: stage 0 — the isolation core and CLI. The HTTP/WebSocket API, file manager, SFTP, networking and backups come next.
+> Status: stage 1 — isolation core, server lifecycle and supervisor daemon. The HTTP/WebSocket API, file manager, SFTP, networking and backups come next.
 
 ## The problem
 
@@ -55,14 +55,44 @@ Run `moat check` to see what your host supports.
 
 ```sh
 moat check
-moat create mc1 --image itzg/minecraft-server --cpu 2 --memory 4G --disk 10G \
-    --pids 512 --io-write 50M -e EULA=TRUE
+
+moat create mc1 --image eclipse-temurin:21-jre --cpu 2 --memory 4G --disk 10G --pids 512 --io-write 50M \
+    -e EULA=TRUE \
+    --install-image alpine:3.20 --install-script ./install-paper.sh \
+    --stop-command stop --stop-timeout 30 \
+    -- java -Xmx3G -jar server.jar nogui
+
 moat start mc1
-moat status mc1
-moat logs mc1
+moat console mc1
+moat send mc1 say hello
+moat set mc1 --memory 6G --disk 20G
 moat stop mc1
 moat rm mc1
 ```
+
+| Command | What it does |
+| --- | --- |
+| `create` | Provisions the quota'd volume, runs the install script, creates the container |
+| `start` / `stop` / `restart` / `kill` | Lifecycle; `stop` sends the stop command (or signal) and waits, then kills |
+| `install` | Re-runs the install script in a throwaway container with the same limits |
+| `set` | Changes limits: CPU, memory, pids and IO live; disk grows online and shrinks while stopped |
+| `console` / `send` / `logs` | Talk to the server's stdin and read its output |
+| `status` / `list` / `path` | Inspect servers, usage and their data directory |
+| `daemon` | Supervisor: restores servers after a reboot and restarts crashed ones |
+
+### Install scripts
+
+The script runs with the server's data mounted at `/mnt/server`, as the server's user, under the same CPU, memory, disk and IO limits. The image's root filesystem stays read-only, so use an installer image that already has the tools you need (`curl`, `jq`, ...) and download into `/mnt/server` or `/tmp`. Output is kept in `/var/lib/moat/logs/<id>-install.log`.
+
+### The daemon
+
+```sh
+install -m 755 moat /usr/local/bin/moat
+install -m 644 scripts/moat.service /etc/systemd/system/moat.service
+systemctl enable --now moat
+```
+
+On start it remounts every server volume, recreates containers whose configuration changed and starts servers that should be running. While running it watches Docker events: a server that exits unexpectedly is restarted with exponential backoff, and after 5 crashes in 10 minutes it is marked as crashed and left stopped. Stopping the daemon never stops servers.
 
 Data lives under `/var/lib/moat` (override with `--root` or `MOAT_ROOT`).
 
@@ -72,6 +102,7 @@ Data lives under `/var/lib/moat` (override with `--root` or `MOAT_ROOT`).
 ./scripts/build-linux.sh
 ./scripts/vm.sh moat check
 ./scripts/vm.sh sh /var/lib/moat-dev/tests/abuse.sh
+./scripts/vm.sh sh /var/lib/moat-dev/tests/lifecycle.sh
 ```
 
 On macOS these run inside the Docker Desktop Linux VM.
