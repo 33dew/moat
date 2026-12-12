@@ -1,0 +1,14 @@
+{
+  "name": "moat-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build && redocly build-docs openapi.yaml --output .vitepress/dist/api/index.html",
+    "preview": "vitepress preview"
+  },
+  "devDependencies": {
+    "@redocly/cli": "^2.91.0",
+    "vitepress": "^1.6.4"
+  }
+}

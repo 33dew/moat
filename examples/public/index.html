@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moat example panel</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+  <h1>Moat example panel</h1>
+  <p class="muted">Every server here belongs to the demo user <b>alice</b>. SFTP: user <code>alice.&lt;server&gt;</code>, password <code>wonderland</code>, port 2022 on the node.</p>
+
+  <form id="create">
+    <input name="name" placeholder="server name, e.g. bot1" required pattern="[a-z0-9-]{1,40}">
+    <button>Create and start</button>
+  </form>
+
+  <table>
+    <thead><tr><th>Server</th><th>Status</th><th>Port</th><th></th></tr></thead>
+    <tbody id="servers"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
+  </table>
+
+  <h2>Webhooks received</h2>
+  <ul id="events" class="events"></ul>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+async function call(method, path, body) {
+  const r = await fetch(path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const data = r.status === 204 ? null : await r.json();
+  if (!r.ok) throw new Error(data?.error ?? r.statusText);
+  return data;
+}
+
+async function refresh() {
+  const [servers, events] = await Promise.all([call('GET', '/api/servers'), call('GET', '/api/events')]);
+  $('#servers').innerHTML = servers.length ? servers.map((s) => `
+    <tr>
+      <td><b>${esc(s.id)}</b></td>
+      <td><span class="status ${esc(s.status)}">${esc(s.status)}</span></td>
+      <td>${esc(s.ports?.[0]?.host ?? '')}</td>
+      <td class="actions">
+        <button data-act="start" data-id="${esc(s.id)}">Start</button>
+        <button data-act="stop" data-id="${esc(s.id)}">Stop</button>
+        <a class="button" href="/console.html?server=${encodeURIComponent(s.id)}">Console</a>
+        <button data-act="delete" data-id="${esc(s.id)}" class="danger">Delete</button>
+      </td>
+    </tr>`).join('') : '<tr><td colspan="4" class="muted">No servers yet.</td></tr>';
+  $('#events').innerHTML = events.map((e) => `<li><code>${esc(e.type)}</code> ${esc(e.server)} <span class="muted">${new Date(e.at * 1000).toLocaleTimeString()}</span></li>`).join('');
+}
+
+$('#create').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const name = new FormData(ev.target).get('name');
+  try { await call('POST', '/api/servers', { name }); ev.target.reset(); } catch (e) { alert(e.message); }
+  refresh();
+});
+
+$('#servers').addEventListener('click', async (ev) => {
+  const b = ev.target.closest('button[data-act]');
+  if (!b) return;
+  const { act, id } = b.dataset;
+  b.disabled = true;
+  try {
+    if (act === 'delete') {
+      if (confirm(`Delete ${id} and its data?`)) await call('DELETE', `/api/servers/${id}`);
+    } else {
+      await call('POST', `/api/servers/${id}/power`, { action: act });
+    }
+  } catch (e) { alert(e.message); }
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

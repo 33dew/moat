@@ -1,0 +1,25 @@
+:root { color-scheme: light dark; --fg: #1b1f24; --bg: #fff; --muted: #6b7280; --line: #e5e7eb; --accent: #0e7490; }
+@media (prefers-color-scheme: dark) { :root { --fg: #e6e8eb; --bg: #0f1216; --muted: #9aa3ad; --line: #262c33; --accent: #22b8cf; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+main { max-width: 900px; margin: 0 auto; padding: 32px 20px; }
+h1 { font-size: 24px; margin: 0 0 8px; }
+h2 { font-size: 17px; margin: 32px 0 8px; }
+a { color: var(--accent); }
+.muted { color: var(--muted); }
+form { display: flex; gap: 8px; margin: 16px 0; flex-wrap: wrap; }
+input { flex: 1; min-width: 200px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; font: inherit; }
+button, .button { padding: 7px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; text-decoration: none; display: inline-block; }
+button:hover, .button:hover { border-color: var(--accent); }
+.danger:hover { border-color: #dc2626; color: #dc2626; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+th { font-weight: 600; color: var(--muted); font-size: 13px; }
+.actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.status { font-size: 13px; padding: 2px 8px; border-radius: 99px; background: var(--line); }
+.status.running { background: #16a34a22; color: #16a34a; }
+.status.crashed, .status.install_failed { background: #dc262622; color: #dc2626; }
+.stats span { margin-right: 12px; }
+.console { height: 420px; overflow: auto; padding: 12px; border-radius: 8px; background: #0b0e11; color: #d1d5db; font: 13px/1.45 ui-monospace, monospace; white-space: pre-wrap; }
+.events { list-style: none; padding: 0; font-size: 14px; }
+.events li { padding: 3px 0; border-bottom: 1px solid var(--line); }

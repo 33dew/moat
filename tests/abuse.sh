@@ -24,7 +24,7 @@ moat check | grep -E "disk quota|io limits"
 START_USED=$(host_used_mb)
 
 echo "-- disk-fill: the 2 GB writer against a 256M quota"
-if run_server t-fill --image node:22-alpine --disk 256M --memory 256M -- node fill.js; then
+if run_server t-fill --image node:22-alpine --disk 256M --memory 1G -- node fill.js; then
     before=$(host_used_mb)
     d=$(moat path t-fill); cp "$HERE/payloads/fill.js" "$d/"; chown 1000:1000 "$d/fill.js"
     moat start t-fill >/dev/null; w=$(moat wait t-fill --timeout 120)

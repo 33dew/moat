@@ -1,0 +1,12 @@
+{
+  "name": "moat-example-express",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@moat/sdk": "file:../../sdk/ts",
+    "express": "^5.1.0"
+  }
+}

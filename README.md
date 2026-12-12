@@ -6,6 +6,8 @@ Moat is a node daemon for people who build their own hosting panel: game servers
 
 > Status: 0.1.0 — isolation core, supervisor daemon, HTTP/WebSocket API with a TypeScript SDK, file manager, SFTP, networking, a TLS reverse proxy, backups (local or S3) and metrics. See the [changelog](CHANGELOG.md) and the [security model](SECURITY.md).
 
+**[Documentation](https://33dew.github.io/moat)** · [API reference](https://33dew.github.io/moat/api/) · [Example panels](examples) in Node.js, Python and PHP
+
 ## The problem
 
 Most Docker-based hosting advertises "0.5 vCPU, 1 GB disk", but the disk limit is a number in a database. A daemon polls the size of each server directory now and then, and data lives in plain bind mounts with no quota. A 40-line Node.js script that writes a 2 GB file fills the host disk before the next poll — and takes down every other server on the machine.

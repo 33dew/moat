@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Console</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+  <p><a href="/">← Servers</a></p>
+  <h1 id="title">Console</h1>
+  <p class="stats"><span id="status" class="status">connecting</span> <span id="cpu"></span> <span id="mem"></span></p>
+  <pre id="out" class="console"></pre>
+  <form id="cmd">
+    <input name="line" placeholder="Type a command, e.g. hello or stop" autocomplete="off">
+    <button>Send</button>
+    <button type="button" data-power="start">Start</button>
+    <button type="button" data-power="restart">Restart</button>
+    <button type="button" data-power="stop">Stop</button>
+  </form>
+  <p class="muted">The browser talks to the Moat node directly with a 15-minute server token the panel minted for it. The node token never leaves the panel.</p>
+</main>
+<script>
+const server = new URLSearchParams(location.search).get('server');
+const $ = (s) => document.querySelector(s);
+$('#title').textContent = `Console: ${server}`;
+let ws;
+
+async function connect() {
+  const r = await fetch(`/api/servers/${encodeURIComponent(server)}/console`, { method: 'POST' });
+  if (!r.ok) { $('#out').textContent = (await r.json()).error; return; }
+  const { url } = await r.json();
+  $('#out').textContent = '';
+  ws = new WebSocket(url);
+  ws.onmessage = (m) => {
+    const { event, data } = JSON.parse(m.data);
+    if (event === 'console') {
+      const out = $('#out');
+      const atBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 4;
+      out.textContent += data;
+      if (atBottom) out.scrollTop = out.scrollHeight;
+    } else if (event === 'status') {
+      $('#status').textContent = data;
+      $('#status').className = `status ${data}`;
+    } else if (event === 'stats') {
+      $('#cpu').textContent = `CPU ${data.cpu_percent.toFixed(1)}%`;
+      $('#mem').textContent = `RAM ${(data.memory / 1048576).toFixed(0)} / ${(data.memory_limit / 1048576).toFixed(0)} MB`;
+    } else if (event === 'error') {
+      $('#out').textContent += `\n[moat] ${data}\n`;
+    }
+  };
+  ws.onclose = () => { $('#status').textContent = 'disconnected'; setTimeout(connect, 3000); };
+}
+
+$('#cmd').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const line = ev.target.line.value;
+  if (line && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ event: 'command', data: line }));
+  ev.target.reset();
+});
+
+document.querySelectorAll('[data-power]').forEach((b) => b.addEventListener('click', () => {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ event: 'power', data: b.dataset.power }));
+}));
+
+connect();
+</script>
+</body>
+</html>

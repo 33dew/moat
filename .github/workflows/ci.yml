@@ -97,6 +97,28 @@ jobs:
           node_run /tests/hardening.mjs
           node_run /tests/sdk.mjs
           docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 alpine:3.20 sh /tests/sftp.sh
+      - name: Example panels
+        if: matrix.backend == 'loop'
+        run: |
+          for ex in node python php; do
+            sudo pkill -x moat || true
+            sleep 2
+            sudo env PATH="$PATH" MOAT_ROOT="$MOAT_ROOT" sh -c 'umask 077; exec moat daemon --listen 127.0.0.1:18080 \
+              --webhook-url http://127.0.0.1:3000/moat/webhook --sftp-auth-url http://127.0.0.1:3000/moat/sftp \
+              --sftp-listen 127.0.0.1:2022 --proxy-http 127.0.0.1:18081 --proxy-https 127.0.0.1:18443 \
+              --port-range 25600-25700' >> daemon.log 2>&1 &
+            for _ in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:18080/api/system && break; sleep 1; done
+            case $ex in
+              node) docker run -d --name moat-example --network host -v "$PWD":/repo -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 node:22-alpine \
+                      sh -c 'cd /repo/examples/node-express && npm install --silent && node server.js' ;;
+              python) docker run -d --name moat-example --network host -v "$PWD/examples":/examples:ro -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 python:3.12-alpine \
+                      sh -c 'pip install -q --root-user-action=ignore -r /examples/python-flask/requirements.txt && python /examples/python-flask/app.py' ;;
+              php) docker run -d --name moat-example --network host -v "$PWD/examples":/examples:ro -e MOAT_TOKEN -e MOAT_URL=http://127.0.0.1:18080 php:8.3-cli-alpine \
+                      php -S 0.0.0.0:3000 /examples/php/index.php ;;
+            esac
+            docker run --rm --network host -v "$PWD/tests":/tests:ro -e MOAT_TOKEN -e EXAMPLE_NAME=$ex node:22-alpine node /tests/examples.mjs || { docker logs moat-example; exit 1; }
+            docker rm -f moat-example
+          done
       - name: Daemon log
         if: always()
         run: cat daemon.log 2>/dev/null | tail -200 || true
